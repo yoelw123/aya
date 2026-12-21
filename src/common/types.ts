@@ -128,10 +128,27 @@ export interface IDiscoveredWifiDevice {
   host: string
   port: number
   connected: boolean
-  source: 'mdns' | 'adb' | 'both'
+  source: 'mdns' | 'adb' | 'both' | 'scan'
 }
-export type IpcDiscoverWifiDevices = () => Promise<IDiscoveredWifiDevice[]>
-export type IpcConnectWifiDevice = (host: string, port: number) => Promise<void>
+export interface IKnownWifiHost {
+  host: string
+  port?: number
+  serial?: string
+  name?: string
+}
+export interface IConnectWifiResult {
+  host: string
+  port: number
+  portChanged?: boolean
+}
+export type IpcDiscoverWifiDevices = (
+  knownHosts?: IKnownWifiHost[]
+) => Promise<IDiscoveredWifiDevice[]>
+export type IpcConnectWifiDevice = (
+  host: string,
+  port: number,
+  serial?: string
+) => Promise<IConnectWifiResult>
 export type IpcCreateShell = (deviceId: string) => Promise<string>
 export type IpcWriteShell = (sessionId: string, data: string) => void
 export type IpcResizeShell = (
@@ -151,8 +168,11 @@ export type IpcReverseTcp = (
   remote: string
 ) => Promise<number>
 export type IpcStartScrcpy = (deviceId: string, args: string[]) => Promise<void>
-export type IpcConnectDevice = (host: string, port?: number) => Promise<void>
-export type IpcDisconnectDevice = IpcConnectDevice
+export type IpcConnectDevice = (
+  host: string,
+  port?: number
+) => Promise<IConnectWifiResult>
+export type IpcDisconnectDevice = (host: string, port?: number) => Promise<void>
 export type IpcMoveFile = (
   deviceId: string,
   src: string,

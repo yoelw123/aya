@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom'
 import { useCallback, useEffect, useState } from 'react'
 import className from 'licia/className'
 import { t } from 'common/util'
-import { IDiscoveredWifiDevice } from 'common/types'
+import { IDiscoveredWifiDevice, IKnownWifiHost } from 'common/types'
 import { IModalProps } from 'share/common/types'
 import { notify } from 'share/renderer/lib/util'
 import { LoadingCircle } from 'share/renderer/components/loading'
@@ -13,6 +13,24 @@ import Style from './WifiConnectModal.module.scss'
 
 interface IWifiConnectModalProps extends IModalProps {
   onOpenPair?: () => void
+}
+
+function parseHostAndPort(id: string): { host: string; port?: number } | null {
+  const ipv6Match = id.match(/^\[([^\]]+)\](?::(\d+))?$/)
+  if (ipv6Match) {
+    return {
+      host: ipv6Match[1],
+      port: ipv6Match[2] ? parseInt(ipv6Match[2], 10) : undefined,
+    }
+  }
+  const ipv4Match = id.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d+))?$/)
+  if (ipv4Match) {
+    return {
+      host: ipv4Match[1],
+      port: ipv4Match[2] ? parseInt(ipv4Match[2], 10) : undefined,
+    }
+  }
+  return null
 }
 
 function getFriendlyName(
@@ -48,7 +66,20 @@ export default observer(function WifiConnectModal(
     setIsScanning(true)
     setErrors({})
     try {
-      const list = await main.discoverWifiDevices()
+      const knownHosts: IKnownWifiHost[] = []
+      for (const d of store.remoteDevices) {
+        const parsed = parseHostAndPort(d.id)
+        if (!parsed) {
+          continue
+        }
+        knownHosts.push({
+          host: parsed.host,
+          port: parsed.port,
+          serial: d.serialno || undefined,
+          name: d.name || undefined,
+        })
+      }
+      const list = await main.discoverWifiDevices(knownHosts)
       setDevices(list)
       setSelectedIds(
         new Set(list.filter((d) => !d.connected).map((d) => d.id))
@@ -118,14 +149,21 @@ export default observer(function WifiConnectModal(
     let succeeded = 0
     let failed = 0
     const nextErrors: Record<string, string> = {}
-    const connectedSet = new Set<string>()
+    const connectedMap = new Map<string, { host: string; port: number }>()
 
     await Promise.all(
       targets.map(async (item) => {
         try {
-          await main.connectWifiDevice(item.host, item.port)
+          const res = await main.connectWifiDevice(
+            item.host,
+            item.port,
+            item.serial || undefined
+          )
           succeeded += 1
-          connectedSet.add(item.id)
+          connectedMap.set(item.id, {
+            host: res?.host || item.host,
+            port: res?.port || item.port,
+          })
         } catch (err) {
           failed += 1
           nextErrors[item.id] = err instanceof Error ? err.message : String(err)
@@ -134,13 +172,22 @@ export default observer(function WifiConnectModal(
     )
 
     setDevices((prev) =>
-      prev.map((d) =>
-        connectedSet.has(d.id) ? { ...d, connected: true } : d
-      )
+      prev.map((d) => {
+        const updated = connectedMap.get(d.id)
+        if (!updated) {
+          return d
+        }
+        return {
+          ...d,
+          host: updated.host,
+          port: updated.port,
+          connected: true,
+        }
+      })
     )
     setSelectedIds((prev) => {
       const next = new Set(prev)
-      for (const id of connectedSet) {
+      for (const id of connectedMap.keys()) {
         next.delete(id)
       }
       return next
@@ -260,6 +307,11 @@ export default observer(function WifiConnectModal(
                       <div className={Style.meta}>
                         {item.host}:{item.port}
                         {showSerial ? ` · ${item.serial}` : ''}
+                        {item.source === 'scan' && (
+                          <span className={Style.scanTag}>
+                            {t('wifiScanTag')}
+                          </span>
+                        )}
                       </div>
                       {rowError && (
                         <div className={Style.itemError} title={rowError}>

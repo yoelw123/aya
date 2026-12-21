@@ -42,9 +42,12 @@ import {
   normalizeMdnsHost,
   startMdnsBrowser,
 } from './adb/mdns'
+import { isHostAlive, isIpv4, scanAdbPortsOnHost } from './adb/portScan'
 import log from 'share/common/log'
 import {
+  IConnectWifiResult,
   IDiscoveredWifiDevice,
+  IKnownWifiHost,
   IQrPairResult,
   IQrPairStatusEvent,
   IpcCancelQrPairSession,
@@ -317,7 +320,7 @@ function getPropValue(key: string, str: string) {
 }
 
 const connectDevice: IpcConnectDevice = async function (host, port) {
-  await client.connect(host, port)
+  return await connectHostWithPortFallback(host, port)
 }
 
 const disconnectDevice: IpcDisconnectDevice = async function (host, port) {
@@ -387,11 +390,108 @@ async function connectWifiEndpoint(host: string, port: number): Promise<void> {
   window.sendAll('changeDevice')
 }
 
-const connectWifiDevice: IpcConnectWifiDevice = async function (host, port) {
-  await connectWifiEndpoint(host, port)
+async function connectHostWithPortFallback(
+  rawHost: string,
+  preferredPort?: number,
+  serial?: string
+): Promise<IConnectWifiResult> {
+  const host = normalizeMdnsHost(rawHost)
+  const initialPort =
+    preferredPort && preferredPort > 0 ? preferredPort : 5555
+  const triedPorts = new Set<number>([initialPort])
+
+  let initialErr: unknown
+  try {
+    await connectWifiEndpoint(host, initialPort)
+    return { host, port: initialPort, portChanged: false }
+  } catch (err) {
+    initialErr = err
+    logger.info(
+      'direct wifi connect failed, checking alternate ports',
+      formatAdbTarget(host, initialPort),
+      err
+    )
+  }
+
+  // Step 2: mDNS fallback for the same host or serial
+  try {
+    const services = await discoverMdnsServices(1800, [
+      '_adb-tls-connect._tcp',
+      '_adb._tcp',
+    ])
+    const candidates = services.filter((s) => {
+      const sHost = normalizeMdnsHost(s.host)
+      const sSerial = extractSerialFromMdnsName(s.name)
+      return sHost === host || (Boolean(serial) && sSerial === serial)
+    })
+    for (const svc of candidates) {
+      const svcHost = normalizeMdnsHost(svc.host)
+      if (svcHost === host && triedPorts.has(svc.port)) {
+        continue
+      }
+      if (svcHost === host) {
+        triedPorts.add(svc.port)
+      }
+      try {
+        await connectWifiEndpoint(svcHost, svc.port)
+        logger.info(
+          'connected via mDNS fallback port',
+          formatAdbTarget(svcHost, svc.port)
+        )
+        return { host: svcHost, port: svc.port, portChanged: true }
+      } catch {
+        // try next candidate
+      }
+    }
+  } catch (err) {
+    logger.warn('mDNS fallback during connect failed', err)
+  }
+
+  // Step 3: Fast TCP port scan on the same IPv4 host
+  if (isIpv4(host) && (await isHostAlive(host))) {
+    let connectedPort = 0
+    await scanAdbPortsOnHost(host, {
+      priorityPorts: initialPort === 5555 ? [] : [5555],
+      excludePorts: Array.from(triedPorts),
+      concurrency: 250,
+      timeoutMs: 180,
+      maxOpen: 5,
+      maxDurationMs: 12_000,
+      onOpenPort: async (port) => {
+        try {
+          await connectWifiEndpoint(host, port)
+          connectedPort = port
+          logger.info(
+            'connected via TCP port scan fallback',
+            formatAdbTarget(host, port)
+          )
+          return true
+        } catch {
+          return false
+        }
+      },
+    })
+    if (connectedPort > 0) {
+      return { host, port: connectedPort, portChanged: true }
+    }
+  }
+
+  throw initialErr instanceof Error
+    ? initialErr
+    : new Error(String(initialErr))
 }
 
-const discoverWifiDevices: IpcDiscoverWifiDevices = async function () {
+const connectWifiDevice: IpcConnectWifiDevice = async function (
+  host,
+  port,
+  serial
+) {
+  return await connectHostWithPortFallback(host, port, serial)
+}
+
+const discoverWifiDevices: IpcDiscoverWifiDevices = async function (
+  knownHosts?: IKnownWifiHost[]
+) {
   const [services, devices] = await Promise.all([
     discoverMdnsServices(2500, ['_adb-tls-connect._tcp', '_adb._tcp']),
     client.listDevices().catch((err) => {
@@ -405,8 +505,12 @@ const discoverWifiDevices: IpcDiscoverWifiDevices = async function () {
     (d: Device) => d.type === 'device' || d.type === 'emulator'
   )
 
-  const items: IDiscoveredWifiDevice[] = services.map((service) => {
+  const itemMap = new Map<string, IDiscoveredWifiDevice>()
+  const mdnsHosts = new Set<string>()
+
+  for (const service of services) {
     const normalizedHost = normalizeMdnsHost(service.host)
+    mdnsHosts.add(normalizedHost.toLowerCase())
     const targetId = formatAdbTarget(normalizedHost, service.port)
     const plainId = `${normalizedHost}:${service.port}`
     const serial = extractSerialFromMdnsName(service.name)
@@ -417,7 +521,7 @@ const discoverWifiDevices: IpcDiscoverWifiDevices = async function () {
         d.id.includes(service.name) ||
         (serial && d.id.includes(serial) && d.id.includes('_adb-tls-connect'))
     )
-    return {
+    itemMap.set(`${normalizedHost.toLowerCase()}|${service.port}`, {
       id: `${service.type}|${normalizedHost}|${service.port}`,
       name: service.name,
       serial,
@@ -426,9 +530,79 @@ const discoverWifiDevices: IpcDiscoverWifiDevices = async function () {
       port: service.port,
       connected,
       source: service.source,
-    }
-  })
+    })
+  }
 
+  // Fallback TCP port scan for previously known IPv4 hosts not seen via mDNS
+  const seenKnownIps = new Set<string>()
+  const hostsToCheck: IKnownWifiHost[] = []
+  for (const kh of knownHosts || []) {
+    const host = normalizeMdnsHost(kh.host || '')
+    if (!isIpv4(host)) {
+      continue
+    }
+    const key = host.toLowerCase()
+    if (seenKnownIps.has(key) || mdnsHosts.has(key)) {
+      continue
+    }
+    const alreadyConnectedOnHost = activeDevices.some(
+      (d) => d.id.startsWith(`${host}:`) || d.id.startsWith(`[${host}]:`)
+    )
+    if (alreadyConnectedOnHost) {
+      continue
+    }
+    seenKnownIps.add(key)
+    hostsToCheck.push({ ...kh, host })
+  }
+
+  if (hostsToCheck.length > 0) {
+    const aliveChecks = await Promise.all(
+      hostsToCheck.map(async (kh) => ({
+        kh,
+        alive: await isHostAlive(kh.host),
+      }))
+    )
+    const aliveHosts = aliveChecks.filter((x) => x.alive).map((x) => x.kh)
+    let nextIdx = 0
+    const scanWorker = async () => {
+      while (nextIdx < aliveHosts.length) {
+        const kh = aliveHosts[nextIdx++]
+        const priorityPorts = kh.port ? [kh.port, 5555] : [5555]
+        const openPorts = await scanAdbPortsOnHost(kh.host, {
+          priorityPorts,
+          concurrency: 200,
+          timeoutMs: 160,
+          maxOpen: 2,
+          maxDurationMs: 8000,
+        })
+        for (const port of openPorts) {
+          const mapKey = `${kh.host.toLowerCase()}|${port}`
+          if (itemMap.has(mapKey)) {
+            continue
+          }
+          const targetId = formatAdbTarget(kh.host, port)
+          const plainId = `${kh.host}:${port}`
+          const connected = activeDevices.some(
+            (d) => d.id === targetId || d.id === plainId
+          )
+          itemMap.set(mapKey, {
+            id: `scan|${kh.host}|${port}`,
+            name: kh.name || kh.serial || kh.host,
+            serial: kh.serial || '',
+            type: port === 5555 ? '_adb._tcp' : '_adb-tls-connect._tcp',
+            host: kh.host,
+            port,
+            connected,
+            source: 'scan',
+          })
+        }
+      }
+    }
+    const scanWorkers = Math.min(2, aliveHosts.length)
+    await Promise.all(Array.from({ length: scanWorkers }, () => scanWorker()))
+  }
+
+  const items = Array.from(itemMap.values())
   items.sort((a, b) => {
     if (a.connected !== b.connected) {
       return a.connected ? 1 : -1

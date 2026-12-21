@@ -21,6 +21,7 @@ import { useState } from 'react'
 export default observer(function Toolbar() {
   const [codePairModalVisible, setCodePairModalVisible] = useState(false)
   const [wifiConnectModalVisible, setWifiConnectModalVisible] = useState(false)
+  const [isConnecting, setIsConnecting] = useState(false)
   const { device, remoteDevices } = store
 
   const wirelessDisabled =
@@ -49,20 +50,34 @@ export default observer(function Toolbar() {
         />
         <LunaToolbarButton
           onClick={async () => {
+            if (isConnecting) {
+              return
+            }
+            setIsConnecting(true)
             try {
-              if (store.port) {
-                await main.connectDevice(store.ip, toNum(store.port))
-              } else {
-                await main.connectDevice(store.ip)
+              const res = store.port
+                ? await main.connectDevice(store.ip, toNum(store.port))
+                : await main.connectDevice(store.ip)
+              if (res && res.port) {
+                store.setPort(String(res.port))
+                if (res.portChanged) {
+                  notify(
+                    t('connectedNewPort', {
+                      target: `${res.host}:${res.port}`,
+                    }),
+                    { icon: 'success' }
+                  )
+                }
               }
             } catch {
               notify(t('connectErr'), { icon: 'error' })
             }
+            setIsConnecting(false)
           }}
           state="hover"
-          disabled={isStrBlank(store.ip)}
+          disabled={isStrBlank(store.ip) || isConnecting}
         >
-          {t('connect')}
+          {isConnecting ? t('connecting') : t('connect')}
         </LunaToolbarButton>
         <LunaToolbarSeparator />
         <LunaToolbarButton

@@ -33,11 +33,21 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get install --no-install-recommends -y icnsutils graphicsmagick xz-utils
-      - run: |
+      - shell: bash
+        run: |
           npm i
           npm run adb
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            test -f resources/adb/adb.exe
+            test -f resources/adb/AdbWinApi.dll
+            test -f resources/adb/AdbWinUsbApi.dll
+          else
+            test -f resources/adb/adb
+          fi
           npm run server
+          test -f resources/aya.dex
           npm run scrcpy
+          test -f resources/scrcpy.jar
           npm run build
           npm run pack
         env:

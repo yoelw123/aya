@@ -51,7 +51,7 @@ export default function CodePairModal(props: IModalProps) {
         }
         qrSessionId.current = session.id
         const image = await QRCode.toDataURL(session.qrContent, {
-          width: 240,
+          width: 184,
           margin: 2,
           errorCorrectionLevel: 'M',
         })

@@ -55,11 +55,18 @@ export default observer(function Toolbar() {
             }
             setIsConnecting(true)
             try {
-              const res = store.port
-                ? await main.connectDevice(store.ip, toNum(store.port))
-                : await main.connectDevice(store.ip)
-              if (res && res.port) {
-                store.setPort(String(res.port))
+              const host = store.ip.trim()
+              const portText = store.port.trim()
+              const res = portText
+                ? await main.connectDevice(host, toNum(portText))
+                : await main.connectDevice(host)
+              if (res) {
+                if (res.host) {
+                  store.setIp(res.host)
+                }
+                if (res.port) {
+                  store.setPort(String(res.port))
+                }
                 if (res.portChanged) {
                   notify(
                     t('connectedNewPort', {

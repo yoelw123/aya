@@ -182,7 +182,7 @@ export function parseAdbMdnsOutput(stdout: string): IMdnsService[] {
 
 export async function getAdbMdnsCheck(): Promise<string> {
   try {
-    const { stdout, stderr } = await spawnAdb(['mdns', 'check'])
+    const { stdout, stderr } = await spawnAdb(['mdns', 'check'], 5000)
     const text = trim(stdout || stderr)
     return text || 'unavailable'
   } catch {
@@ -192,7 +192,7 @@ export async function getAdbMdnsCheck(): Promise<string> {
 
 export async function getAdbMdnsServices(): Promise<IMdnsService[]> {
   try {
-    const { stdout, stderr, code } = await spawnAdb(['mdns', 'services'])
+    const { stdout, stderr, code } = await spawnAdb(['mdns', 'services'], 5000)
     if (code !== 0) {
       logger.warn(
         'adb mdns services failed',
@@ -431,24 +431,30 @@ export function startMdnsBrowser(
     const authorities = (packet.authorities || []) as DnsRecordLike[]
     const records: DnsRecordLike[] = [...answers, ...additionals, ...authorities]
 
+    const senderIp = rinfo?.address ? normalizeMdnsHost(rinfo.address) : ''
+    const isLocalQuery =
+      packet.type === 'query' && Boolean(senderIp) && localIps.has(senderIp)
+    if (isLocalQuery) {
+      return
+    }
+
     if (packet.type === 'response' || records.length > 0) {
       packetsReceived += 1
     } else {
       return
     }
 
-    const senderIp = rinfo?.address ? normalizeMdnsHost(rinfo.address) : ''
     const followUpQuestions: Array<{
       name: string
       type: 'PTR' | 'SRV' | 'TXT' | 'A' | 'AAAA'
     }> = []
 
+    // Pass 1: A and AAAA records so hostIps is populated before SRV processing
     for (const rec of records) {
       if (!rec.name || !rec.type || rec.data === undefined) {
         continue
       }
-      const nameClean = stripTrailingDot(rec.name)
-      const nameLower = nameClean.toLowerCase()
+      const nameLower = stripTrailingDot(rec.name).toLowerCase()
       const recType = rec.type.toUpperCase()
 
       if (recType === 'A' && typeof rec.data === 'string') {
@@ -465,56 +471,76 @@ export function startMdnsBrowser(
           entry.ipv6 = ip
           hostIps.set(nameLower, entry)
         }
-      } else if (recType === 'PTR' && typeof rec.data === 'string') {
-        const baseType = normalizeServiceType(nameLower)
-        if (trackedTypes.has(baseType)) {
-          const ptrTarget = stripTrailingDot(rec.data)
-          const ptrTargetLower = ptrTarget.toLowerCase()
-          if (!srvMap.has(ptrTargetLower)) {
-            followUpQuestions.push(
-              { name: ptrTarget, type: 'SRV' },
-              { name: ptrTarget, type: 'TXT' }
-            )
-          }
-        }
-      } else if (recType === 'SRV' && rec.data && typeof rec.data === 'object') {
-        const srv = rec.data as SrvDataLike
-        if (!srv.target || !srv.port || srv.port <= 0) {
-          continue
-        }
-        let matchedType = ''
-        let instanceName = ''
-        for (const t of trackedTypes) {
-          const suffix = `.${t}.local`
-          if (nameLower.endsWith(suffix)) {
-            matchedType = t
-            instanceName = nameClean.slice(0, -suffix.length)
-            break
-          }
-        }
-        if (!matchedType || !instanceName) {
-          continue
-        }
-        const targetClean = stripTrailingDot(srv.target)
-        const targetLower = targetClean.toLowerCase()
-        const fallbackIp =
-          senderIp && isUsableIpv4(senderIp) && !localIps.has(senderIp)
-            ? senderIp
-            : undefined
+      }
+    }
 
-        const existing = srvMap.get(nameLower)
-        srvMap.set(nameLower, {
-          name: instanceName,
-          type: matchedType,
-          targetLower,
-          port: srv.port,
-          fallbackIp: fallbackIp || existing?.fallbackIp,
-          updatedAt: Date.now(),
-        })
+    // Pass 2: SRV records so srvMap is populated before PTR processing
+    for (const rec of records) {
+      if (!rec.name || !rec.type || !rec.data || typeof rec.data !== 'object') {
+        continue
+      }
+      if (rec.type.toUpperCase() !== 'SRV') {
+        continue
+      }
+      const nameClean = stripTrailingDot(rec.name)
+      const nameLower = nameClean.toLowerCase()
+      const srv = rec.data as SrvDataLike
+      if (!srv.target || !srv.port || srv.port <= 0) {
+        continue
+      }
+      let matchedType = ''
+      let instanceName = ''
+      for (const t of trackedTypes) {
+        const suffix = `.${t}.local`
+        if (nameLower.endsWith(suffix)) {
+          matchedType = t
+          instanceName = nameClean.slice(0, -suffix.length)
+          break
+        }
+      }
+      if (!matchedType || !instanceName) {
+        continue
+      }
+      const targetClean = stripTrailingDot(srv.target)
+      const targetLower = targetClean.toLowerCase()
+      const fallbackIp =
+        senderIp && isUsableIpv4(senderIp) && !localIps.has(senderIp)
+          ? senderIp
+          : undefined
 
-        const ipEntry = hostIps.get(targetLower)
-        if (!ipEntry?.ipv4) {
-          followUpQuestions.push({ name: targetClean, type: 'A' })
+      const existing = srvMap.get(nameLower)
+      srvMap.set(nameLower, {
+        name: instanceName,
+        type: matchedType,
+        targetLower,
+        port: srv.port,
+        fallbackIp: fallbackIp || existing?.fallbackIp,
+        updatedAt: Date.now(),
+      })
+
+      const ipEntry = hostIps.get(targetLower)
+      if (!ipEntry?.ipv4) {
+        followUpQuestions.push({ name: targetClean, type: 'A' })
+      }
+    }
+
+    // Pass 3: PTR records (only query SRV/TXT if not already resolved)
+    for (const rec of records) {
+      if (!rec.name || !rec.type || typeof rec.data !== 'string') {
+        continue
+      }
+      if (rec.type.toUpperCase() !== 'PTR') {
+        continue
+      }
+      const baseType = normalizeServiceType(stripTrailingDot(rec.name).toLowerCase())
+      if (trackedTypes.has(baseType)) {
+        const ptrTarget = stripTrailingDot(rec.data)
+        const ptrTargetLower = ptrTarget.toLowerCase()
+        if (!srvMap.has(ptrTargetLower)) {
+          followUpQuestions.push(
+            { name: ptrTarget, type: 'SRV' },
+            { name: ptrTarget, type: 'TXT' }
+          )
         }
       }
     }
@@ -522,6 +548,19 @@ export function startMdnsBrowser(
     if (followUpQuestions.length > 0) {
       sendFollowUp(followUpQuestions, senderIp, sourceQuerier)
     }
+  }
+
+  function queryListener() {
+    if (
+      stopped ||
+      !listenerSocket ||
+      !listenerReady ||
+      trackedTypesList.length === 0
+    ) {
+      return
+    }
+    const buf = encodePtrQuery(trackedTypesList)
+    sendBuffer(listenerSocket, buf, queryPort, MDNS_ADDR)
   }
 
   function queryQuerier(q: QuerierSocket) {
@@ -532,10 +571,16 @@ export function startMdnsBrowser(
     sendBuffer(q.socket, buf, queryPort, MDNS_ADDR)
 
     for (const peer of unicastPeers) {
+      if (peer === '127.0.0.1') {
+        if (q.iface === '0.0.0.0') {
+          sendBuffer(q.socket, buf, queryPort, peer)
+        }
+        continue
+      }
       if (
         q.iface === '0.0.0.0' ||
-        (q.subnetPrefix && peer.startsWith(q.subnetPrefix)) ||
-        (explicitPeers.has(peer) && peer === '127.0.0.1')
+        explicitPeers.has(peer) ||
+        (q.subnetPrefix && peer.startsWith(q.subnetPrefix))
       ) {
         sendBuffer(q.socket, buf, queryPort, peer)
       }
@@ -546,6 +591,7 @@ export function startMdnsBrowser(
     if (stopped) {
       return
     }
+    queryListener()
     for (const q of queriers) {
       queryQuerier(q)
     }
@@ -579,6 +625,7 @@ export function startMdnsBrowser(
       } catch (err) {
         logger.debug('mDNS listener multicast options failed', err)
       }
+      queryListener()
     })
     listener.bind({ port: queryPort, address: '0.0.0.0', exclusive: false })
   } catch (err) {

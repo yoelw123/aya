@@ -1,6 +1,7 @@
 import net from 'node:net'
 import childProcess from 'node:child_process'
 import isWindows from 'licia/isWindows'
+import isMac from 'licia/isMac'
 
 export interface IPortScanOptions {
   priorityPorts?: number[]
@@ -21,14 +22,20 @@ export function isHostAlive(host: string): Promise<boolean> {
     return Promise.resolve(false)
   }
   const args = isWindows
-    ? ['-n', '1', '-w', '500', host]
-    : ['-c', '1', '-W', '1', host]
+    ? ['-n', '1', '-w', '800', host]
+    : isMac
+      ? ['-c', '1', '-W', '1000', host]
+      : ['-c', '1', '-W', '1', host]
 
   return new Promise((resolve) => {
     let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     const finish = (value: boolean) => {
       if (!settled) {
         settled = true
+        if (timer) {
+          clearTimeout(timer)
+        }
         resolve(value)
       }
     }
@@ -38,6 +45,14 @@ export function isHostAlive(host: string): Promise<boolean> {
         windowsHide: true,
         stdio: 'ignore',
       })
+      timer = setTimeout(() => {
+        try {
+          cp.kill()
+        } catch {
+          // ignore kill errors
+        }
+        finish(true)
+      }, 2500)
       cp.on('error', () => finish(true))
       cp.on('close', (code) => finish(code === 0))
     } catch {

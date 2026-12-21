@@ -191,7 +191,10 @@ export function getAdbPath() {
   return bin
 }
 
-export function spawnAdb(args: string[]): Promise<{
+export function spawnAdb(
+  args: string[],
+  timeoutMs?: number
+): Promise<{
   stdout: string
   stderr: string
   code: number | null
@@ -210,6 +213,28 @@ export function spawnAdb(args: string[]): Promise<{
 
     let stdout = ''
     let stderr = ''
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    if (timeoutMs && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) {
+          return
+        }
+        settled = true
+        try {
+          cp.kill()
+        } catch {
+          // ignore kill errors
+        }
+        const timeoutMsg = `ADB command timed out after ${timeoutMs}ms`
+        resolve({
+          stdout,
+          stderr: stderr ? `${stderr}\n${timeoutMsg}` : timeoutMsg,
+          code: null,
+        })
+      }, timeoutMs)
+    }
 
     cp.stdout?.on('data', (data) => {
       stdout += data.toString()
@@ -220,10 +245,24 @@ export function spawnAdb(args: string[]): Promise<{
     })
 
     cp.on('error', (err) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      if (timer) {
+        clearTimeout(timer)
+      }
       reject(err)
     })
 
     cp.on('close', (code) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      if (timer) {
+        clearTimeout(timer)
+      }
       resolve({ stdout, stderr, code })
     })
   })

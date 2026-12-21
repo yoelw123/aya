@@ -3,6 +3,7 @@ import {
   IpcClearPackage,
   IpcCloseLogcat,
   IpcConnectDevice,
+  IpcConnectWifiDevice,
   IpcCreateDir,
   IpcCreateQrPairSession,
   IpcCreateShell,
@@ -10,6 +11,7 @@ import {
   IpcDeleteFile,
   IpcDisablePackage,
   IpcDisconnectDevice,
+  IpcDiscoverWifiDevices,
   IpcDumpWindowHierarchy,
   IpcEnablePackage,
   IpcForward,
@@ -130,5 +132,7 @@ export default Object.assign(mainObj, {
   createQrPairSession: invoke<IpcCreateQrPairSession>('createQrPairSession'),
   waitQrPairSession: invoke<IpcWaitQrPairSession>('waitQrPairSession'),
   cancelQrPairSession: invoke<IpcCancelQrPairSession>('cancelQrPairSession'),
+  discoverWifiDevices: invoke<IpcDiscoverWifiDevices>('discoverWifiDevices'),
+  connectWifiDevice: invoke<IpcConnectWifiDevice>('connectWifiDevice'),
   getFileUrl: invoke<IpcGetFileUrl>('getFileUrl'),
 })

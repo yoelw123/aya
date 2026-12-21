@@ -69,6 +69,13 @@
   }
 }
 
+.qr-slow-hint {
+  margin: 4px 0 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-text-secondary);
+}
+
 .qr-error {
   max-height: 48px;
   margin: 4px 0 8px;

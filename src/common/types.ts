@@ -115,6 +115,23 @@ export type IpcWaitQrPairSession = (
   sessionId: string
 ) => Promise<IQrPairResult>
 export type IpcCancelQrPairSession = (sessionId: string) => Promise<void>
+export interface IQrPairStatusEvent {
+  sessionId: string
+  stage: 'waiting' | 'pairing' | 'connecting' | 'connected' | 'paired'
+  detail?: string
+}
+export interface IDiscoveredWifiDevice {
+  id: string
+  name: string
+  serial: string
+  type: string
+  host: string
+  port: number
+  connected: boolean
+  source: 'mdns' | 'adb' | 'both'
+}
+export type IpcDiscoverWifiDevices = () => Promise<IDiscoveredWifiDevice[]>
+export type IpcConnectWifiDevice = (host: string, port: number) => Promise<void>
 export type IpcCreateShell = (deviceId: string) => Promise<string>
 export type IpcWriteShell = (sessionId: string, data: string) => void
 export type IpcResizeShell = (

@@ -15,10 +15,12 @@ import store from '../store'
 import { isRemoteDevice } from '../lib/util'
 import some from 'licia/some'
 import CodePairModal from './CodePairModal'
+import WifiConnectModal from './WifiConnectModal'
 import { useState } from 'react'
 
 export default observer(function Toolbar() {
   const [codePairModalVisible, setCodePairModalVisible] = useState(false)
+  const [wifiConnectModalVisible, setWifiConnectModalVisible] = useState(false)
   const { device, remoteDevices } = store
 
   const wirelessDisabled =
@@ -68,6 +70,12 @@ export default observer(function Toolbar() {
           state="hover"
         >
           {t('pair')}
+        </LunaToolbarButton>
+        <LunaToolbarButton
+          onClick={() => setWifiConnectModalVisible(true)}
+          state="hover"
+        >
+          {t('autoConnect')}
         </LunaToolbarButton>
         <LunaToolbarSpace />
         <ToolbarIcon
@@ -132,6 +140,11 @@ export default observer(function Toolbar() {
       <CodePairModal
         visible={codePairModalVisible}
         onClose={() => setCodePairModalVisible(false)}
+      />
+      <WifiConnectModal
+        visible={wifiConnectModalVisible}
+        onClose={() => setWifiConnectModalVisible(false)}
+        onOpenPair={() => setCodePairModalVisible(true)}
       />
     </>
   )

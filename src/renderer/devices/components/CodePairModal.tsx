@@ -22,6 +22,7 @@ export default function CodePairModal(props: IModalProps) {
   const [isPairing, setIsPairing] = useState(false)
   const [qrImage, setQrImage] = useState('')
   const [qrStatus, setQrStatus] = useState('qrPairPreparing')
+  const [qrDetail, setQrDetail] = useState('')
   const [qrError, setQrError] = useState('')
   const [secondsLeft, setSecondsLeft] = useState(0)
   const [qrAttempt, setQrAttempt] = useState(0)
@@ -38,8 +39,34 @@ export default function CodePairModal(props: IModalProps) {
     let sessionId = ''
 
     setQrImage('')
+    setQrDetail('')
     setQrError('')
     setQrStatus('qrPairPreparing')
+
+    const offStatus = main.on(
+      'qrPairStatus',
+      (evt: { sessionId: string; stage: string; detail?: string }) => {
+        if (!active || !evt || evt.sessionId !== qrSessionId.current) {
+          return
+        }
+        if (evt.stage === 'waiting') {
+          setQrStatus('qrPairWaiting')
+          setQrDetail('')
+        } else if (evt.stage === 'pairing') {
+          setQrStatus('qrPairPairing')
+          setQrDetail(evt.detail || '')
+        } else if (evt.stage === 'connecting') {
+          setQrStatus('qrPairConnecting')
+          setQrDetail(evt.detail || '')
+        } else if (evt.stage === 'connected') {
+          setQrStatus('qrPairConnected')
+          setQrDetail(evt.detail || '')
+        } else if (evt.stage === 'paired') {
+          setQrStatus('qrPairPaired')
+          setQrDetail(evt.detail || '')
+        }
+      }
+    )
 
     async function startQrPairing() {
       try {
@@ -101,6 +128,9 @@ export default function CodePairModal(props: IModalProps) {
 
     return () => {
       active = false
+      if (typeof offStatus === 'function') {
+        offStatus()
+      }
       if (interval) {
         clearInterval(interval)
       }
@@ -186,8 +216,13 @@ export default function CodePairModal(props: IModalProps) {
                 qrStatus === 'qrPairConnected' || qrStatus === 'qrPairPaired',
             })}
           >
-            {t(qrStatus, { seconds: secondsLeft })}
+            {t(qrStatus, { seconds: secondsLeft, target: qrDetail })}
           </div>
+          {qrStatus === 'qrPairWaiting' &&
+            secondsLeft > 0 &&
+            secondsLeft <= 105 && (
+              <div className={Style.qrSlowHint}>{t('qrPairSlowHint')}</div>
+            )}
           {qrError && <div className={Style.qrError}>{qrError}</div>}
           {qrStatus === 'qrPairFailed' && (
             <button

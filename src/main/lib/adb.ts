@@ -461,7 +461,9 @@ async function connectQrPairedDevice(
       const plainId = `${connectHost}:${service.port}`
       const alreadyConnected = devices.some(
         (device) =>
-          (device.id === targetId || device.id === plainId) &&
+          (device.id === targetId ||
+            device.id === plainId ||
+            device.id.includes(service.name)) &&
           device.type === 'device'
       )
       if (!alreadyConnected) {

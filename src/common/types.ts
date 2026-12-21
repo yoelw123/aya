@@ -112,13 +112,15 @@ export interface IQrPairResult {
 }
 export type IpcCreateQrPairSession = () => Promise<IQrPairSession>
 export type IpcWaitQrPairSession = (
-  sessionId: string
+  sessionId: string,
+  knownHosts?: string[]
 ) => Promise<IQrPairResult>
 export type IpcCancelQrPairSession = (sessionId: string) => Promise<void>
 export interface IQrPairStatusEvent {
   sessionId: string
   stage: 'waiting' | 'pairing' | 'connecting' | 'connected' | 'paired'
   detail?: string
+  diag?: string
 }
 export interface IDiscoveredWifiDevice {
   id: string

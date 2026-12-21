@@ -37,6 +37,7 @@ import {
   discoverMdnsServices,
   extractSerialFromMdnsName,
   formatAdbTarget,
+  getAdbMdnsCheck,
   getAdbMdnsServices,
   mergeMdnsServices,
   normalizeMdnsHost,
@@ -360,9 +361,10 @@ const qrPairTimeout = 2 * 60 * 1000
 function emitQrPairStatus(
   sessionId: string,
   stage: IQrPairStatusEvent['stage'],
-  detail?: string
+  detail?: string,
+  diag?: string
 ) {
-  const payload: IQrPairStatusEvent = { sessionId, stage, detail }
+  const payload: IQrPairStatusEvent = { sessionId, stage, detail, diag }
   window.sendAll('qrPairStatus', payload)
 }
 
@@ -492,8 +494,13 @@ const connectWifiDevice: IpcConnectWifiDevice = async function (
 const discoverWifiDevices: IpcDiscoverWifiDevices = async function (
   knownHosts?: IKnownWifiHost[]
 ) {
+  const unicastPeers = (knownHosts || []).map((k) => k.host).filter(Boolean)
   const [services, devices] = await Promise.all([
-    discoverMdnsServices(2500, ['_adb-tls-connect._tcp', '_adb._tcp']),
+    discoverMdnsServices(
+      2500,
+      ['_adb-tls-connect._tcp', '_adb._tcp'],
+      unicastPeers
+    ),
     client.listDevices().catch((err) => {
       logger.warn('listDevices failed during wifi discovery', err)
       return [] as Device[]
@@ -654,9 +661,11 @@ const cancelQrPairSession: IpcCancelQrPairSession = async function (sessionId) {
 
 async function waitForQrPairingService(
   session: QrPairSessionState,
-  browser: MdnsBrowser
+  browser: MdnsBrowser,
+  adbMdnsStatus: string
 ): Promise<IMdnsService | null> {
   const seenOtherPairing = new Set<string>()
+  const adbShort = adbMdnsStatus.split(/\r?\n/)[0].slice(0, 60)
   let tick = 0
   while (Date.now() < session.expiresAt) {
     if (session.cancelled) {
@@ -664,7 +673,6 @@ async function waitForQrPairingService(
     }
     const mdnsServices = browser.getServices()
     const adbServices = tick % 2 === 0 ? await getAdbMdnsServices() : []
-    tick += 1
     const allServices = mergeMdnsServices(mdnsServices, adbServices)
     const targetNameLower = session.serviceName.toLowerCase()
 
@@ -687,6 +695,18 @@ async function waitForQrPairingService(
         logger.info('Observed other pairing service', key, `source=${svc.source}`)
       }
     }
+
+    if (tick % 6 === 0) {
+      const d = browser.getDiagnostics()
+      const seenPart =
+        seenOtherPairing.size > 0
+          ? ` | seen: ${Array.from(seenOtherPairing).slice(0, 2).join(', ')}`
+          : ''
+      const diag = `mDNS: ${d.interfaces.length} iface, ${d.packetsReceived} pkts, ${d.unicastPeerCount} peers | ADB: ${adbShort}${seenPart}`
+      emitQrPairStatus(session.id, 'waiting', undefined, diag)
+    }
+
+    tick += 1
     await sleep(500)
   }
   throw new Error('QR pairing timed out')
@@ -739,7 +759,8 @@ async function connectQrPairedDevice(
 }
 
 const waitQrPairSession: IpcWaitQrPairSession = async function (
-  sessionId
+  sessionId,
+  knownHosts?: string[]
 ): Promise<IQrPairResult> {
   const session = qrPairSessions.get(sessionId)
   if (!session) {
@@ -750,15 +771,26 @@ const waitQrPairSession: IpcWaitQrPairSession = async function (
   }
   session.waiting = true
 
-  const browser = startMdnsBrowser([
-    '_adb-tls-pairing._tcp',
-    '_adb-tls-connect._tcp',
-  ])
+  const adbMdnsStatus = await getAdbMdnsCheck()
+  const browser = startMdnsBrowser(
+    ['_adb-tls-pairing._tcp', '_adb-tls-connect._tcp'],
+    { unicastPeers: knownHosts }
+  )
   session.browser = browser
-  emitQrPairStatus(sessionId, 'waiting')
+  const d0 = browser.getDiagnostics()
+  emitQrPairStatus(
+    sessionId,
+    'waiting',
+    undefined,
+    `mDNS: ${d0.interfaces.length} iface, ${d0.packetsReceived} pkts, ${d0.unicastPeerCount} peers | ADB: ${adbMdnsStatus.split(/\r?\n/)[0].slice(0, 60)}`
+  )
 
   try {
-    const service = await waitForQrPairingService(session, browser)
+    const service = await waitForQrPairingService(
+      session,
+      browser,
+      adbMdnsStatus
+    )
     if (!service) {
       return { host: '', port: 0, connected: false, cancelled: true }
     }

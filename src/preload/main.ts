@@ -1,8 +1,10 @@
 import {
+  IpcCancelQrPairSession,
   IpcClearPackage,
   IpcCloseLogcat,
   IpcConnectDevice,
   IpcCreateDir,
+  IpcCreateQrPairSession,
   IpcCreateShell,
   IpcDeleteDir,
   IpcDeleteFile,
@@ -47,6 +49,7 @@ import {
   IpcStopPackage,
   IpcUninstallPackage,
   IpcWipeAvdData,
+  IpcWaitQrPairSession,
   IpcWriteShell,
 } from 'common/types'
 import { IpcGetStore, IpcSetStore } from 'share/common/types'
@@ -124,5 +127,8 @@ export default Object.assign(mainObj, {
   wipeAvdData: invoke<IpcWipeAvdData>('wipeAvdData'),
   restartAdbServer: invoke('restartAdbServer'),
   pairDevice: invoke<IpcPairDevice>('pairDevice'),
+  createQrPairSession: invoke<IpcCreateQrPairSession>('createQrPairSession'),
+  waitQrPairSession: invoke<IpcWaitQrPairSession>('waitQrPairSession'),
+  cancelQrPairSession: invoke<IpcCancelQrPairSession>('cancelQrPairSession'),
   getFileUrl: invoke<IpcGetFileUrl>('getFileUrl'),
 })

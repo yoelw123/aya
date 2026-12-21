@@ -99,6 +99,22 @@ export type IpcPairDevice = (
   port: number,
   password: string
 ) => Promise<void>
+export interface IQrPairSession {
+  id: string
+  qrContent: string
+  expiresAt: number
+}
+export interface IQrPairResult {
+  host: string
+  port: number
+  connected: boolean
+  cancelled?: boolean
+}
+export type IpcCreateQrPairSession = () => Promise<IQrPairSession>
+export type IpcWaitQrPairSession = (
+  sessionId: string
+) => Promise<IQrPairResult>
+export type IpcCancelQrPairSession = (sessionId: string) => Promise<void>
 export type IpcCreateShell = (deviceId: string) => Promise<string>
 export type IpcWriteShell = (sessionId: string, data: string) => void
 export type IpcResizeShell = (

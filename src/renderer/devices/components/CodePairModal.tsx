@@ -7,6 +7,7 @@ import className from 'licia/className'
 import { useEffect, useRef, useState } from 'react'
 import LunaOtpInput from 'luna-otp-input/react'
 import toNum from 'licia/toNum'
+import trim from 'licia/trim'
 import { notify } from 'share/renderer/lib/util'
 import QRCode from 'qrcode'
 import store from '../store'
@@ -40,6 +41,14 @@ export default function CodePairModal(props: IModalProps) {
   const [secondsLeft, setSecondsLeft] = useState(0)
   const [qrAttempt, setQrAttempt] = useState(0)
   const qrSessionId = useRef('')
+  const onCloseRef = useRef(props.onClose)
+  onCloseRef.current = props.onClose
+
+  useEffect(() => {
+    if (!props.visible || mode === 'code') {
+      setPassword('')
+    }
+  }, [props.visible, mode])
 
   useEffect(() => {
     if (!props.visible || mode !== 'qr') {
@@ -133,7 +142,7 @@ export default function CodePairModal(props: IModalProps) {
           icon: 'success',
         })
         main.sendToWindow('main', 'refreshDevices')
-        closeTimer = setTimeout(props.onClose, 1200)
+        closeTimer = setTimeout(() => onCloseRef.current(), 1200)
       } catch (err) {
         if (!active) {
           return
@@ -169,10 +178,24 @@ export default function CodePairModal(props: IModalProps) {
     }
   }, [mode, props.visible, qrAttempt])
 
+  const cleanIp = trim(ip)
+  const portNum = toNum(trim(port))
+  const cleanPassword = trim(password)
+  const disabled =
+    isPairing ||
+    !cleanIp ||
+    !Number.isInteger(portNum) ||
+    portNum < 1 ||
+    portNum > 65535 ||
+    cleanPassword.length < 6
+
   async function pair() {
+    if (disabled) {
+      return
+    }
     setIsPairing(true)
     try {
-      await main.pairDevice(ip, toNum(port), password)
+      await main.pairDevice(cleanIp, portNum, cleanPassword)
       notify(t('pairSuccess'), { icon: 'success' })
       main.sendToWindow('main', 'refreshDevices')
       props.onClose()
@@ -192,8 +215,6 @@ export default function CodePairModal(props: IModalProps) {
     }
     props.onClose()
   }
-
-  const disabled = isPairing || !ip || !port || !password || password.length < 6
 
   return createPortal(
     <LunaModal

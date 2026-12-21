@@ -93,8 +93,15 @@ class Store extends BaseStore {
   updateDevices(devices: IDevice[]) {
     const onlineRemote = filter(devices, (device) => isRemoteDevice(device.id))
     const onlineIds = new Set(onlineRemote.map((d) => d.id))
+    const onlineWireless = filter(
+      devices,
+      (d) =>
+        isRemoteDevice(d.id) ||
+        d.id.includes('_adb-tls-connect') ||
+        d.id.includes('_adb._tcp')
+    )
     const onlineSerials = new Set(
-      onlineRemote.map((d) => d.serialno).filter((s) => Boolean(s))
+      onlineWireless.map((d) => d.serialno).filter((s) => Boolean(s))
     )
 
     let offlineRemote: IDevice[] = toJS(this.remoteDevices)
@@ -123,12 +130,19 @@ class Store extends BaseStore {
     main.setDevicesStore('remoteDevices', remoteDevices)
 
     if (this.device) {
-      const id = this.device.id
-      each(concat(remoteDevices, this.devices), (device) => {
-        if (device.id === id) {
-          this.selectDevice(device)
-        }
-      })
+      const prevId = this.device.id
+      const prevSerial = this.device.serialno
+      const allDevices: IDevice[] = concat(remoteDevices, this.devices)
+      let matched = find(allDevices, (device) => device.id === prevId)
+      if (!matched && prevSerial) {
+        matched = find(
+          allDevices,
+          (device) => device.type !== 'offline' && device.serialno === prevSerial
+        )
+      }
+      if (matched) {
+        this.selectDevice(matched)
+      }
     }
   }
   removeRemoteDevice(id: string) {

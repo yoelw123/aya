@@ -328,15 +328,50 @@ const disconnectDevice: IpcDisconnectDevice = async function (host, port) {
   await client.disconnect(host, port)
 }
 
+function parseHostPortInput(
+  rawHost: string,
+  preferredPort?: number
+): { host: string; port?: number } {
+  const cleaned = trim(rawHost)
+  const validPreferred =
+    preferredPort && preferredPort > 0 ? preferredPort : undefined
+  const ipv6Match = cleaned.match(/^\[([^\]]+)\]:(\d+)$/)
+  if (ipv6Match) {
+    return {
+      host: ipv6Match[1],
+      port: validPreferred ?? parseInt(ipv6Match[2], 10),
+    }
+  }
+  const hostPortMatch = cleaned.match(/^([^:\s]+):(\d+)$/)
+  if (hostPortMatch) {
+    return {
+      host: hostPortMatch[1],
+      port: validPreferred ?? parseInt(hostPortMatch[2], 10),
+    }
+  }
+  return {
+    host: normalizeMdnsHost(cleaned),
+    port: validPreferred,
+  }
+}
+
 const pairDevice: IpcPairDevice = async function (host, port, password) {
-  const { stdout, stderr, code } = await spawnAdb([
-    'pair',
-    `${host}:${port}`,
-    password,
-  ])
+  const normalizedHost = normalizeMdnsHost(host)
+  const cleanPassword = trim(password)
+  if (!normalizedHost) {
+    throw new Error('Invalid host address')
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Invalid pairing port')
+  }
+  const target = formatAdbTarget(normalizedHost, port)
+  const { stdout, stderr, code } = await spawnAdb(
+    ['pair', target, cleanPassword],
+    20_000
+  )
   const output = trim(`${stdout}\n${stderr}`)
-  const safeOutput = password
-    ? output.replaceAll(password, '[redacted]')
+  const safeOutput = cleanPassword
+    ? output.replaceAll(cleanPassword, '[redacted]')
     : output
   if (code !== 0 || !/Successfully paired/i.test(output)) {
     throw new Error(
@@ -379,9 +414,16 @@ function randomQrValue(length: number) {
   return result
 }
 
-async function connectWifiEndpoint(host: string, port: number): Promise<void> {
+async function connectWifiEndpoint(
+  host: string,
+  port: number,
+  timeoutMs = 10_000
+): Promise<void> {
   const target = formatAdbTarget(host, port)
-  const { stdout, stderr, code } = await spawnAdb(['connect', target])
+  const { stdout, stderr, code } = await spawnAdb(
+    ['connect', target],
+    timeoutMs
+  )
   const output = trim(`${stdout}\n${stderr}`)
   logger.info('connect wifi endpoint', target, `exit=${code}`, output)
   if (code !== 0 || !/connected to|already connected to/i.test(output)) {
@@ -397,9 +439,9 @@ async function connectHostWithPortFallback(
   preferredPort?: number,
   serial?: string
 ): Promise<IConnectWifiResult> {
-  const host = normalizeMdnsHost(rawHost)
-  const initialPort =
-    preferredPort && preferredPort > 0 ? preferredPort : 5555
+  const parsed = parseHostPortInput(rawHost, preferredPort)
+  const host = parsed.host
+  const initialPort = parsed.port && parsed.port > 0 ? parsed.port : 5555
   const triedPorts = new Set<number>([initialPort])
 
   let initialErr: unknown
@@ -417,10 +459,11 @@ async function connectHostWithPortFallback(
 
   // Step 2: mDNS fallback for the same host or serial
   try {
-    const services = await discoverMdnsServices(1800, [
-      '_adb-tls-connect._tcp',
-      '_adb._tcp',
-    ])
+    const services = await discoverMdnsServices(
+      1800,
+      ['_adb-tls-connect._tcp', '_adb._tcp'],
+      isIpv4(host) ? [host] : undefined
+    )
     const candidates = services.filter((s) => {
       const sHost = normalizeMdnsHost(s.host)
       const sSerial = extractSerialFromMdnsName(s.name)
@@ -461,7 +504,7 @@ async function connectHostWithPortFallback(
       maxDurationMs: 12_000,
       onOpenPort: async (port) => {
         try {
-          await connectWifiEndpoint(host, port)
+          await connectWifiEndpoint(host, port, 6_000)
           connectedPort = port
           logger.info(
             'connected via TCP port scan fallback',
@@ -725,6 +768,19 @@ async function connectQrPairedDevice(
   let tick = 0
 
   while (Date.now() < deadline && !session.cancelled) {
+    const devices = await client.listDevices().catch(() => [] as Device[])
+    const matchedDevice = devices.find(
+      (device) =>
+        device.type === 'device' &&
+        (device.id.startsWith(`${targetHost}:`) ||
+          device.id.startsWith(`[${targetHost}]:`) ||
+          (Boolean(guidLower) && device.id.toLowerCase().includes(guidLower)))
+    )
+    if (matchedDevice) {
+      window.sendAll('changeDevice')
+      return true
+    }
+
     const mdnsServices = browser.getServices()
     const adbServices = tick % 2 === 0 ? await getAdbMdnsServices() : []
     tick += 1
@@ -738,7 +794,6 @@ async function connectQrPairedDevice(
     )
     if (service) {
       const connectHost = normalizeMdnsHost(service.host)
-      const devices = await client.listDevices().catch(() => [] as Device[])
       const targetId = formatAdbTarget(connectHost, service.port)
       const plainId = `${connectHost}:${service.port}`
       const alreadyConnected = devices.some(
@@ -749,9 +804,19 @@ async function connectQrPairedDevice(
           device.type === 'device'
       )
       if (!alreadyConnected) {
-        await connectWifiEndpoint(connectHost, service.port)
+        try {
+          await connectWifiEndpoint(connectHost, service.port, 8_000)
+          return true
+        } catch (err) {
+          logger.warn(
+            'post-QR connect attempt failed, retrying',
+            targetId,
+            err
+          )
+        }
+      } else {
+        return true
       }
-      return true
     }
     await sleep(500)
   }
@@ -796,11 +861,10 @@ const waitQrPairSession: IpcWaitQrPairSession = async function (
     }
     const target = formatAdbTarget(service.host, service.port)
     emitQrPairStatus(sessionId, 'pairing', target)
-    const { stdout, stderr, code } = await spawnAdb([
-      'pair',
-      target,
-      session.password,
-    ])
+    const { stdout, stderr, code } = await spawnAdb(
+      ['pair', target, session.password],
+      20_000
+    )
     const output = trim(`${stdout}\n${stderr}`)
     const safeOutput = output.replaceAll(session.password, '[redacted]')
     logger.info(
@@ -815,6 +879,14 @@ const waitQrPairSession: IpcWaitQrPairSession = async function (
           safeOutput || 'No error details returned by ADB'
         }`
       )
+    }
+    if (session.cancelled) {
+      return {
+        host: service.host,
+        port: service.port,
+        connected: false,
+        cancelled: true,
+      }
     }
     const guidMatch = output.match(/\[guid=([^\]]+)\]/i)
     const guid = guidMatch ? guidMatch[1] : ''

@@ -1,7 +1,7 @@
 import { observer } from 'mobx-react-lite'
 import LunaModal from 'luna-modal/react'
 import { createPortal } from 'react-dom'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import className from 'licia/className'
 import { t } from 'common/util'
 import { IDiscoveredWifiDevice, IKnownWifiHost } from 'common/types'
@@ -13,6 +13,10 @@ import Style from './WifiConnectModal.module.scss'
 
 interface IWifiConnectModalProps extends IModalProps {
   onOpenPair?: () => void
+}
+
+function formatHostPort(host: string, port: number): string {
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`
 }
 
 function parseHostAndPort(id: string): { host: string; port?: number } | null {
@@ -61,8 +65,10 @@ export default observer(function WifiConnectModal(
   const [isConnecting, setIsConnecting] = useState(false)
   const [connectingIds, setConnectingIds] = useState<Set<string>>(new Set())
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const scanSeqRef = useRef(0)
 
   const scan = useCallback(async () => {
+    const seq = ++scanSeqRef.current
     setIsScanning(true)
     setErrors({})
     try {
@@ -80,22 +86,33 @@ export default observer(function WifiConnectModal(
         })
       }
       const list = await main.discoverWifiDevices(knownHosts)
+      if (seq !== scanSeqRef.current) {
+        return
+      }
       setDevices(list)
       setSelectedIds(
         new Set(list.filter((d) => !d.connected).map((d) => d.id))
       )
     } catch (err) {
+      if (seq !== scanSeqRef.current) {
+        return
+      }
       const reason = err instanceof Error ? err.message : String(err)
       notify(reason, { icon: 'error' })
       setDevices([])
       setSelectedIds(new Set())
     }
-    setIsScanning(false)
+    if (seq === scanSeqRef.current) {
+      setIsScanning(false)
+    }
   }, [])
 
   useEffect(() => {
     if (props.visible) {
       scan()
+    } else {
+      scanSeqRef.current += 1
+      setIsScanning(false)
     }
   }, [props.visible, scan])
 
@@ -131,7 +148,10 @@ export default observer(function WifiConnectModal(
     }
   }
 
-  async function connectList(targets: IDiscoveredWifiDevice[]) {
+  async function connectList(
+    targets: IDiscoveredWifiDevice[],
+    closeOnAllSuccess: boolean
+  ) {
     if (targets.length === 0) {
       return
     }
@@ -202,7 +222,10 @@ export default observer(function WifiConnectModal(
 
     if (failed === 0 && succeeded > 0) {
       notify(t('wifiConnectSuccess', { count: succeeded }), { icon: 'success' })
-      if (targets.length === selectedIds.size || targets.length === connectableDevices.length) {
+      if (
+        closeOnAllSuccess ||
+        connectableDevices.every((d) => connectedMap.has(d.id))
+      ) {
         props.onClose()
       }
     } else if (succeeded > 0 && failed > 0) {
@@ -305,7 +328,7 @@ export default observer(function WifiConnectModal(
                     <div className={Style.info}>
                       <div className={Style.name}>{friendlyName}</div>
                       <div className={Style.meta}>
-                        {item.host}:{item.port}
+                        {formatHostPort(item.host, item.port)}
                         {showSerial ? ` · ${item.serial}` : ''}
                         {item.source === 'scan' && (
                           <span className={Style.scanTag}>
@@ -331,7 +354,7 @@ export default observer(function WifiConnectModal(
                           disabled={isConnecting}
                           onClick={(e) => {
                             e.stopPropagation()
-                            connectList([item])
+                            connectList([item], false)
                           }}
                         >
                           {isRowConnecting ? t('connecting') : t('connect')}
@@ -359,7 +382,8 @@ export default observer(function WifiConnectModal(
                   connectList(
                     devices.filter(
                       (d) => !d.connected && selectedIds.has(d.id)
-                    )
+                    ),
+                    true
                   )
                 }
               >

@@ -9,10 +9,22 @@ import LunaOtpInput from 'luna-otp-input/react'
 import toNum from 'licia/toNum'
 import { notify } from 'share/renderer/lib/util'
 import QRCode from 'qrcode'
+import store from '../store'
 import Style from './CodePairModal.module.scss'
 import { LoadingCircle } from 'share/renderer/components/loading'
 
 type PairMode = 'qr' | 'code'
+
+function getSavedIpv4Hosts(): string[] {
+  const seen = new Set<string>()
+  for (const d of store.remoteDevices) {
+    const match = d.id.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/)
+    if (match) {
+      seen.add(match[1])
+    }
+  }
+  return Array.from(seen)
+}
 
 export default function CodePairModal(props: IModalProps) {
   const [mode, setMode] = useState<PairMode>('qr')
@@ -23,6 +35,7 @@ export default function CodePairModal(props: IModalProps) {
   const [qrImage, setQrImage] = useState('')
   const [qrStatus, setQrStatus] = useState('qrPairPreparing')
   const [qrDetail, setQrDetail] = useState('')
+  const [qrDiag, setQrDiag] = useState('')
   const [qrError, setQrError] = useState('')
   const [secondsLeft, setSecondsLeft] = useState(0)
   const [qrAttempt, setQrAttempt] = useState(0)
@@ -40,14 +53,23 @@ export default function CodePairModal(props: IModalProps) {
 
     setQrImage('')
     setQrDetail('')
+    setQrDiag('')
     setQrError('')
     setQrStatus('qrPairPreparing')
 
     const offStatus = main.on(
       'qrPairStatus',
-      (evt: { sessionId: string; stage: string; detail?: string }) => {
+      (evt: {
+        sessionId: string
+        stage: string
+        detail?: string
+        diag?: string
+      }) => {
         if (!active || !evt || evt.sessionId !== qrSessionId.current) {
           return
+        }
+        if (evt.diag !== undefined) {
+          setQrDiag(evt.diag)
         }
         if (evt.stage === 'waiting') {
           setQrStatus('qrPairWaiting')
@@ -97,7 +119,8 @@ export default function CodePairModal(props: IModalProps) {
         updateCountdown()
         interval = setInterval(updateCountdown, 1000)
 
-        const result = await main.waitQrPairSession(session.id)
+        const knownHosts = getSavedIpv4Hosts()
+        const result = await main.waitQrPairSession(session.id, knownHosts)
         if (!active || result.cancelled) {
           return
         }
@@ -223,6 +246,7 @@ export default function CodePairModal(props: IModalProps) {
             secondsLeft <= 105 && (
               <div className={Style.qrSlowHint}>{t('qrPairSlowHint')}</div>
             )}
+          {qrDiag && <div className={Style.qrDiag}>{qrDiag}</div>}
           {qrError && <div className={Style.qrError}>{qrError}</div>}
           {qrStatus === 'qrPairFailed' && (
             <button

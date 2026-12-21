@@ -1,5 +1,7 @@
+import dgram from 'node:dgram'
 import os from 'node:os'
-import multicastDns from 'multicast-dns'
+import childProcess from 'node:child_process'
+import dnsPacket from 'dns-packet'
 import trim from 'licia/trim'
 import toNum from 'licia/toNum'
 import sleep from 'licia/sleep'
@@ -7,6 +9,9 @@ import log from 'share/common/log'
 import { spawnAdb } from './base'
 
 const logger = log('mdns')
+
+const MDNS_ADDR = '224.0.0.251'
+const DEFAULT_MDNS_PORT = 5353
 
 export interface IMdnsService {
   name: string
@@ -16,10 +21,26 @@ export interface IMdnsService {
   source: 'mdns' | 'adb' | 'both'
 }
 
+export interface IMdnsDiagnostics {
+  interfaces: string[]
+  listenerReady: boolean
+  querierCount: number
+  unicastPeerCount: number
+  packetsReceived: number
+  servicesSeen: number
+  adbMdnsStatus?: string
+}
+
 export interface MdnsBrowser {
   queryNow: () => void
   getServices: () => IMdnsService[]
+  getDiagnostics: () => IMdnsDiagnostics
   stop: () => void
+}
+
+export interface IMdnsBrowserOptions {
+  unicastPeers?: string[]
+  queryPort?: number
 }
 
 interface SrvEntry {
@@ -45,6 +66,13 @@ interface DnsRecordLike {
 interface SrvDataLike {
   target?: string
   port?: number
+}
+
+interface QuerierSocket {
+  iface: string
+  subnetPrefix: string | null
+  socket: dgram.Socket
+  ready: boolean
 }
 
 export function normalizeMdnsHost(host: string): string {
@@ -84,11 +112,36 @@ function isLinkLocalIpv6(ip: string): boolean {
 }
 
 function isUsableIpv4(ip: string): boolean {
-  return (
-    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) &&
-    !ip.startsWith('127.') &&
-    !ip.startsWith('169.254.')
-  )
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    return false
+  }
+  const parts = ip.split('.').map((p) => parseInt(p, 10))
+  if (parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return false
+  }
+  if (parts[0] === 0 || parts[0] === 127 || parts[0] >= 224) {
+    return false
+  }
+  if (parts[0] === 169 && parts[1] === 254) {
+    return false
+  }
+  return true
+}
+
+function isValidIpv4(ip: string): boolean {
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    return false
+  }
+  const parts = ip.split('.').map((p) => parseInt(p, 10))
+  return parts.every((n) => !Number.isNaN(n) && n >= 0 && n <= 255)
+}
+
+function getSubnetPrefix24(ip: string): string | null {
+  if (!isUsableIpv4(ip)) {
+    return null
+  }
+  const parts = ip.split('.')
+  return `${parts[0]}.${parts[1]}.${parts[2]}.`
 }
 
 export function parseAdbMdnsOutput(stdout: string): IMdnsService[] {
@@ -127,6 +180,16 @@ export function parseAdbMdnsOutput(stdout: string): IMdnsService[] {
   return services
 }
 
+export async function getAdbMdnsCheck(): Promise<string> {
+  try {
+    const { stdout, stderr } = await spawnAdb(['mdns', 'check'])
+    const text = trim(stdout || stderr)
+    return text || 'unavailable'
+  } catch {
+    return 'unavailable'
+  }
+}
+
 export async function getAdbMdnsServices(): Promise<IMdnsService[]> {
   try {
     const { stdout, stderr, code } = await spawnAdb(['mdns', 'services'])
@@ -145,6 +208,83 @@ export async function getAdbMdnsServices(): Promise<IMdnsService[]> {
   }
 }
 
+export function parseArpOutput(stdout: string, localIpv4s: string[]): string[] {
+  const localSet = new Set(localIpv4s.map(normalizeMdnsHost))
+  const prefixes = new Set<string>()
+  for (const ip of localSet) {
+    const prefix = getSubnetPrefix24(ip)
+    if (prefix) {
+      prefixes.add(prefix)
+    }
+  }
+  if (prefixes.size === 0) {
+    return []
+  }
+
+  const found = new Set<string>()
+  const ipRegex = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/g
+  let match: RegExpExecArray | null
+  while ((match = ipRegex.exec(stdout)) !== null) {
+    const ip = match[1]
+    if (!isUsableIpv4(ip) || localSet.has(ip)) {
+      continue
+    }
+    const lastOctet = parseInt(ip.split('.')[3], 10)
+    if (lastOctet === 0 || lastOctet === 1 || lastOctet === 255) {
+      continue
+    }
+    const prefix = getSubnetPrefix24(ip)
+    if (prefix && prefixes.has(prefix)) {
+      found.add(ip)
+      if (found.size >= 32) {
+        break
+      }
+    }
+  }
+  return Array.from(found)
+}
+
+export function getLanArpPeers(localIpv4s: string[]): Promise<string[]> {
+  return new Promise((resolve) => {
+    let stdout = ''
+    let settled = false
+    const finish = () => {
+      if (!settled) {
+        settled = true
+        resolve(parseArpOutput(stdout, localIpv4s))
+      }
+    }
+    try {
+      const cp = childProcess.spawn('arp', ['-a'], {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+      const timer = setTimeout(() => {
+        try {
+          cp.kill()
+        } catch {
+          // ignore
+        }
+        finish()
+      }, 2000)
+      cp.stdout?.on('data', (chunk) => {
+        stdout += chunk.toString()
+      })
+      cp.on('error', () => {
+        clearTimeout(timer)
+        finish()
+      })
+      cp.on('close', () => {
+        clearTimeout(timer)
+        finish()
+      })
+    } catch {
+      finish()
+    }
+  })
+}
+
 function getLocalIpv4Interfaces(): { active: string[]; allIps: Set<string> } {
   const active: string[] = []
   const allIps = new Set<string>()
@@ -158,7 +298,9 @@ function getLocalIpv4Interfaces(): { active: string[]; allIps: Set<string> } {
       allIps.add(normalizeMdnsHost(addr.address))
       const isIpv4 = addr.family === 'IPv4' || String(addr.family) === '4'
       if (isIpv4 && !addr.internal && isUsableIpv4(addr.address)) {
-        active.push(addr.address)
+        if (!active.includes(addr.address)) {
+          active.push(addr.address)
+        }
       }
     }
   }
@@ -166,40 +308,140 @@ function getLocalIpv4Interfaces(): { active: string[]; allIps: Set<string> } {
   return { active, allIps }
 }
 
-export function startMdnsBrowser(serviceTypes: string[]): MdnsBrowser {
-  const trackedTypes = new Set(serviceTypes.map(normalizeServiceType))
-  const { active: ipv4Interfaces, allIps: localIps } = getLocalIpv4Interfaces()
-  const srvMap = new Map<string, SrvEntry>()
-  const hostIps = new Map<string, HostIpEntry>()
-  const instances = new Set<ReturnType<typeof multicastDns>>()
-  let stopped = false
+function encodePtrQuery(serviceTypes: string[]): Buffer {
+  return dnsPacket.encode({
+    type: 'query',
+    id: 0,
+    flags: 0,
+    questions: serviceTypes.map((t) => ({
+      name: `${t}.local`,
+      type: 'PTR' as const,
+      class: 'IN' as const,
+    })),
+  })
+}
 
-  function sendQuery(
-    instance: ReturnType<typeof multicastDns>,
-    questions: Array<{ name: string; type: 'PTR' | 'SRV' | 'TXT' | 'A' | 'AAAA' }>
-  ) {
-    if (stopped || questions.length === 0) {
-      return
-    }
-    try {
-      instance.query({ questions })
-    } catch (err) {
-      logger.warn('mDNS query failed', err)
+function encodeQuestions(
+  questions: Array<{ name: string; type: 'PTR' | 'SRV' | 'TXT' | 'A' | 'AAAA' }>
+): Buffer {
+  return dnsPacket.encode({
+    type: 'query',
+    id: 0,
+    flags: 0,
+    questions: questions.map((q) => ({
+      name: q.name,
+      type: q.type,
+      class: 'IN' as const,
+    })),
+  })
+}
+
+export function startMdnsBrowser(
+  serviceTypes: string[],
+  options: IMdnsBrowserOptions = {}
+): MdnsBrowser {
+  const trackedTypes = new Set(serviceTypes.map(normalizeServiceType))
+  const trackedTypesList = Array.from(trackedTypes)
+  const queryPort = options.queryPort ?? DEFAULT_MDNS_PORT
+  const { active: ipv4Interfaces, allIps: localIps } = getLocalIpv4Interfaces()
+  const explicitPeers = new Set<string>()
+  const unicastPeers = new Set<string>()
+
+  for (const rawPeer of options.unicastPeers || []) {
+    const peer = normalizeMdnsHost(rawPeer)
+    if (isValidIpv4(peer) && (!localIps.has(peer) || peer === '127.0.0.1')) {
+      explicitPeers.add(peer)
+      unicastPeers.add(peer)
     }
   }
 
-  function handleResponse(
-    instance: ReturnType<typeof multicastDns>,
-    packet: { answers?: DnsRecordLike[]; additionals?: DnsRecordLike[] },
-    rinfo?: { address?: string }
+  const srvMap = new Map<string, SrvEntry>()
+  const hostIps = new Map<string, HostIpEntry>()
+  const queriers: QuerierSocket[] = []
+  let listenerSocket: dgram.Socket | null = null
+  let listenerReady = false
+  let packetsReceived = 0
+  let stopped = false
+
+  function sendBuffer(
+    socket: dgram.Socket,
+    buf: Buffer,
+    port: number,
+    address: string
   ) {
     if (stopped) {
       return
     }
-    const records: DnsRecordLike[] = [
-      ...(packet.answers || []),
-      ...(packet.additionals || []),
-    ]
+    try {
+      socket.send(buf, port, address, (err) => {
+        if (err && !stopped) {
+          logger.debug('mDNS send error', `${address}:${port}`, err.message)
+        }
+      })
+    } catch (err) {
+      logger.debug('mDNS send threw', `${address}:${port}`, err)
+    }
+  }
+
+  function sendFollowUp(
+    questions: Array<{
+      name: string
+      type: 'PTR' | 'SRV' | 'TXT' | 'A' | 'AAAA'
+    }>,
+    replyToIp?: string,
+    preferQuerier?: QuerierSocket
+  ) {
+    if (stopped || questions.length === 0) {
+      return
+    }
+    const buf = encodeQuestions(questions)
+    const targets = preferQuerier ? [preferQuerier] : queriers
+    for (const q of targets) {
+      if (!q.ready) {
+        continue
+      }
+      sendBuffer(q.socket, buf, queryPort, MDNS_ADDR)
+      if (
+        replyToIp &&
+        isValidIpv4(replyToIp) &&
+        (!localIps.has(replyToIp) || explicitPeers.has(replyToIp))
+      ) {
+        sendBuffer(q.socket, buf, queryPort, replyToIp)
+      }
+    }
+  }
+
+  function handlePacket(
+    msg: Buffer,
+    rinfo: dgram.RemoteInfo,
+    sourceQuerier?: QuerierSocket
+  ) {
+    if (stopped) {
+      return
+    }
+    let packet: dnsPacket.DecodedPacket
+    try {
+      packet = dnsPacket.decode(msg)
+    } catch {
+      return
+    }
+
+    const answers = (packet.answers || []) as DnsRecordLike[]
+    const additionals = (packet.additionals || []) as DnsRecordLike[]
+    const authorities = (packet.authorities || []) as DnsRecordLike[]
+    const records: DnsRecordLike[] = [...answers, ...additionals, ...authorities]
+
+    if (packet.type === 'response' || records.length > 0) {
+      packetsReceived += 1
+    } else {
+      return
+    }
+
+    const senderIp = rinfo?.address ? normalizeMdnsHost(rinfo.address) : ''
+    const followUpQuestions: Array<{
+      name: string
+      type: 'PTR' | 'SRV' | 'TXT' | 'A' | 'AAAA'
+    }> = []
 
     for (const rec of records) {
       if (!rec.name || !rec.type || rec.data === undefined) {
@@ -229,10 +471,10 @@ export function startMdnsBrowser(serviceTypes: string[]): MdnsBrowser {
           const ptrTarget = stripTrailingDot(rec.data)
           const ptrTargetLower = ptrTarget.toLowerCase()
           if (!srvMap.has(ptrTargetLower)) {
-            sendQuery(instance, [
+            followUpQuestions.push(
               { name: ptrTarget, type: 'SRV' },
-              { name: ptrTarget, type: 'TXT' },
-            ])
+              { name: ptrTarget, type: 'TXT' }
+            )
           }
         }
       } else if (recType === 'SRV' && rec.data && typeof rec.data === 'object') {
@@ -255,7 +497,6 @@ export function startMdnsBrowser(serviceTypes: string[]): MdnsBrowser {
         }
         const targetClean = stripTrailingDot(srv.target)
         const targetLower = targetClean.toLowerCase()
-        const senderIp = rinfo?.address ? normalizeMdnsHost(rinfo.address) : ''
         const fallbackIp =
           senderIp && isUsableIpv4(senderIp) && !localIps.has(senderIp)
             ? senderIp
@@ -273,89 +514,138 @@ export function startMdnsBrowser(serviceTypes: string[]): MdnsBrowser {
 
         const ipEntry = hostIps.get(targetLower)
         if (!ipEntry?.ipv4) {
-          sendQuery(instance, [{ name: targetClean, type: 'A' }])
+          followUpQuestions.push({ name: targetClean, type: 'A' })
         }
       }
     }
+
+    if (followUpQuestions.length > 0) {
+      sendFollowUp(followUpQuestions, senderIp, sourceQuerier)
+    }
   }
 
-  function createInstance(iface: string | undefined, port?: number) {
-    if (stopped) {
+  function queryQuerier(q: QuerierSocket) {
+    if (stopped || !q.ready || trackedTypesList.length === 0) {
       return
     }
-    const opts: Record<string, unknown> = {
-      loopback: true,
-      reuseAddr: true,
-    }
-    if (iface) {
-      opts.interface = iface
-    }
-    if (port !== undefined) {
-      opts.port = port
-    }
+    const buf = encodePtrQuery(trackedTypesList)
+    sendBuffer(q.socket, buf, queryPort, MDNS_ADDR)
 
-    let retriedEphemeral = false
-    let instance: ReturnType<typeof multicastDns>
-    try {
-      instance = multicastDns(opts)
-    } catch (err) {
-      logger.warn('mDNS create failed', iface || 'default', err)
-      if (port !== 0) {
-        createInstance(iface, 0)
-      }
-      return
-    }
-
-    instances.add(instance)
-    instance.on('response', (packet, rinfo) => {
-      handleResponse(
-        instance,
-        packet as { answers?: DnsRecordLike[]; additionals?: DnsRecordLike[] },
-        rinfo as { address?: string }
-      )
-    })
-    instance.on('error', (err: NodeJS.ErrnoException) => {
-      logger.warn('mDNS socket error', iface || 'default', err.code || err.message)
+    for (const peer of unicastPeers) {
       if (
-        !stopped &&
-        !retriedEphemeral &&
-        port !== 0 &&
-        (err.code === 'EACCES' || err.code === 'EADDRINUSE')
+        q.iface === '0.0.0.0' ||
+        (q.subnetPrefix && peer.startsWith(q.subnetPrefix)) ||
+        (explicitPeers.has(peer) && peer === '127.0.0.1')
       ) {
-        retriedEphemeral = true
-        instances.delete(instance)
-        try {
-          instance.destroy()
-        } catch {
-          // ignore destroy errors
-        }
-        createInstance(iface, 0)
+        sendBuffer(q.socket, buf, queryPort, peer)
       }
-    })
-  }
-
-  if (ipv4Interfaces.length > 0) {
-    for (const iface of ipv4Interfaces) {
-      createInstance(iface)
     }
-  } else {
-    createInstance(undefined)
   }
 
   function queryNow() {
     if (stopped) {
       return
     }
-    const questions = Array.from(trackedTypes).map((t) => ({
-      name: `${t}.local`,
-      type: 'PTR' as const,
-    }))
-    for (const instance of instances) {
-      sendQuery(instance, questions)
+    for (const q of queriers) {
+      queryQuerier(q)
     }
   }
 
-  queryNow()
+  // Socket A: Shared multicast listener explicitly bound to 0.0.0.0:MDNS_PORT
+  try {
+    const listener = dgram.createSocket({ type: 'udp4', reuseAddr: true })
+    listenerSocket = listener
+    listener.on('message', (msg, rinfo) => handlePacket(msg, rinfo))
+    listener.on('error', (err: NodeJS.ErrnoException) => {
+      logger.warn('mDNS listener error', err.code || err.message)
+    })
+    listener.on('listening', () => {
+      if (stopped) {
+        return
+      }
+      listenerReady = true
+      const membershipIfaces =
+        ipv4Interfaces.length > 0 ? ipv4Interfaces : ['0.0.0.0']
+      for (const iface of membershipIfaces) {
+        try {
+          listener.addMembership(MDNS_ADDR, iface)
+        } catch (err) {
+          logger.debug('mDNS addMembership failed', iface, err)
+        }
+      }
+      try {
+        listener.setMulticastLoopback(true)
+        listener.setMulticastTTL(255)
+      } catch (err) {
+        logger.debug('mDNS listener multicast options failed', err)
+      }
+    })
+    listener.bind({ port: queryPort, address: '0.0.0.0', exclusive: false })
+  } catch (err) {
+    logger.warn('mDNS listener create failed', err)
+  }
+
+  // Socket B: RFC 6762 §6.7 ephemeral-port querier per active IPv4 interface
+  const querierIfaces =
+    ipv4Interfaces.length > 0 ? [...ipv4Interfaces] : ['0.0.0.0']
+  if (explicitPeers.has('127.0.0.1') && !querierIfaces.includes('0.0.0.0')) {
+    querierIfaces.push('0.0.0.0')
+  }
+
+  for (const iface of querierIfaces) {
+    try {
+      const socket = dgram.createSocket({ type: 'udp4', reuseAddr: false })
+      const q: QuerierSocket = {
+        iface,
+        subnetPrefix: getSubnetPrefix24(iface),
+        socket,
+        ready: false,
+      }
+      queriers.push(q)
+      socket.on('message', (msg, rinfo) => handlePacket(msg, rinfo, q))
+      socket.on('error', (err: NodeJS.ErrnoException) => {
+        logger.warn('mDNS querier error', iface, err.code || err.message)
+      })
+      socket.on('listening', () => {
+        if (stopped) {
+          return
+        }
+        q.ready = true
+        if (iface !== '0.0.0.0') {
+          try {
+            socket.setMulticastInterface(iface)
+          } catch (err) {
+            logger.debug('mDNS setMulticastInterface failed', iface, err)
+          }
+        }
+        try {
+          socket.setMulticastTTL(255)
+        } catch (err) {
+          logger.debug('mDNS setMulticastTTL failed', iface, err)
+        }
+        queryQuerier(q)
+      })
+      socket.bind({ port: 0, address: iface })
+    } catch (err) {
+      logger.warn('mDNS querier create failed', iface, err)
+    }
+  }
+
+  // Load LAN ARP peers asynchronously for unicast port-5353 probing
+  if (ipv4Interfaces.length > 0) {
+    getLanArpPeers(ipv4Interfaces)
+      .then((peers) => {
+        if (stopped || peers.length === 0) {
+          return
+        }
+        for (const p of peers) {
+          unicastPeers.add(p)
+        }
+        queryNow()
+      })
+      .catch(() => undefined)
+  }
+
   const interval = setInterval(queryNow, 1500)
 
   function getServices(): IMdnsService[] {
@@ -376,23 +666,42 @@ export function startMdnsBrowser(serviceTypes: string[]): MdnsBrowser {
     return result
   }
 
+  function getDiagnostics(): IMdnsDiagnostics {
+    return {
+      interfaces: ipv4Interfaces,
+      listenerReady,
+      querierCount: queriers.filter((q) => q.ready).length,
+      unicastPeerCount: unicastPeers.size,
+      packetsReceived,
+      servicesSeen: srvMap.size,
+    }
+  }
+
   function stop() {
     if (stopped) {
       return
     }
     stopped = true
     clearInterval(interval)
-    for (const instance of instances) {
+    if (listenerSocket) {
       try {
-        instance.destroy()
+        listenerSocket.close()
       } catch {
-        // ignore destroy errors
+        // ignore close errors
+      }
+      listenerSocket = null
+    }
+    for (const q of queriers) {
+      try {
+        q.socket.close()
+      } catch {
+        // ignore close errors
       }
     }
-    instances.clear()
+    queriers.length = 0
   }
 
-  return { queryNow, getServices, stop }
+  return { queryNow, getServices, getDiagnostics, stop }
 }
 
 export function mergeMdnsServices(
@@ -430,9 +739,10 @@ export function mergeMdnsServices(
 
 export async function discoverMdnsServices(
   durationMs = 2500,
-  serviceTypes = ['_adb-tls-connect._tcp', '_adb._tcp']
+  serviceTypes = ['_adb-tls-connect._tcp', '_adb._tcp'],
+  unicastPeers?: string[]
 ): Promise<IMdnsService[]> {
-  const browser = startMdnsBrowser(serviceTypes)
+  const browser = startMdnsBrowser(serviceTypes, { unicastPeers })
   try {
     const firstWait = Math.min(1000, durationMs)
     await sleep(firstWait)

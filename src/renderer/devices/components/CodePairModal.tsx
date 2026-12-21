@@ -4,30 +4,140 @@ import { createPortal } from 'react-dom'
 import { IModalProps } from 'share/common/types'
 import { Input, Row } from 'share/renderer/components/setting'
 import className from 'licia/className'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import LunaOtpInput from 'luna-otp-input/react'
 import toNum from 'licia/toNum'
 import { notify } from 'share/renderer/lib/util'
+import QRCode from 'qrcode'
 import Style from './CodePairModal.module.scss'
 import { LoadingCircle } from 'share/renderer/components/loading'
 
+type PairMode = 'qr' | 'code'
+
 export default function CodePairModal(props: IModalProps) {
+  const [mode, setMode] = useState<PairMode>('qr')
   const [ip, setIp] = useState('')
   const [port, setPort] = useState('')
   const [password, setPassword] = useState('')
   const [isPairing, setIsPairing] = useState(false)
+  const [qrImage, setQrImage] = useState('')
+  const [qrStatus, setQrStatus] = useState('qrPairPreparing')
+  const [qrError, setQrError] = useState('')
+  const [secondsLeft, setSecondsLeft] = useState(0)
+  const [qrAttempt, setQrAttempt] = useState(0)
+  const qrSessionId = useRef('')
+
+  useEffect(() => {
+    if (!props.visible || mode !== 'qr') {
+      return
+    }
+
+    let active = true
+    let interval: ReturnType<typeof setInterval> | undefined
+    let closeTimer: ReturnType<typeof setTimeout> | undefined
+    let sessionId = ''
+
+    setQrImage('')
+    setQrError('')
+    setQrStatus('qrPairPreparing')
+
+    async function startQrPairing() {
+      try {
+        const session = await main.createQrPairSession()
+        sessionId = session.id
+        if (!active) {
+          await main.cancelQrPairSession(session.id)
+          return
+        }
+        qrSessionId.current = session.id
+        const image = await QRCode.toDataURL(session.qrContent, {
+          width: 240,
+          margin: 2,
+          errorCorrectionLevel: 'M',
+        })
+        if (!active) {
+          await main.cancelQrPairSession(session.id)
+          return
+        }
+        setQrImage(image)
+        setQrStatus('qrPairWaiting')
+
+        const updateCountdown = () => {
+          setSecondsLeft(
+            Math.max(0, Math.ceil((session.expiresAt - Date.now()) / 1000))
+          )
+        }
+        updateCountdown()
+        interval = setInterval(updateCountdown, 1000)
+
+        const result = await main.waitQrPairSession(session.id)
+        if (!active || result.cancelled) {
+          return
+        }
+        qrSessionId.current = ''
+        if (interval) {
+          clearInterval(interval)
+        }
+        setQrStatus(result.connected ? 'qrPairConnected' : 'qrPairPaired')
+        notify(t(result.connected ? 'qrPairConnected' : 'qrPairPaired'), {
+          icon: 'success',
+        })
+        main.sendToWindow('main', 'refreshDevices')
+        closeTimer = setTimeout(props.onClose, 1200)
+      } catch (err) {
+        if (!active) {
+          return
+        }
+        if (interval) {
+          clearInterval(interval)
+        }
+        const reason = err instanceof Error ? err.message : String(err)
+        setQrStatus('qrPairFailed')
+        setQrError(reason)
+      }
+    }
+
+    startQrPairing()
+
+    return () => {
+      active = false
+      if (interval) {
+        clearInterval(interval)
+      }
+      if (closeTimer) {
+        clearTimeout(closeTimer)
+      }
+      if (sessionId) {
+        main.cancelQrPairSession(sessionId).catch(() => undefined)
+      }
+      if (qrSessionId.current === sessionId) {
+        qrSessionId.current = ''
+      }
+    }
+  }, [mode, props.visible, qrAttempt])
 
   async function pair() {
     setIsPairing(true)
     try {
       await main.pairDevice(ip, toNum(port), password)
+      notify(t('pairSuccess'), { icon: 'success' })
+      main.sendToWindow('main', 'refreshDevices')
       props.onClose()
-    } catch {
-      notify(t('commonErr'), {
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      notify(t('pairFailed', { reason }), {
         icon: 'error',
       })
     }
     setIsPairing(false)
+  }
+
+  function close() {
+    if (qrSessionId.current) {
+      main.cancelQrPairSession(qrSessionId.current).catch(() => undefined)
+      qrSessionId.current = ''
+    }
+    props.onClose()
   }
 
   const disabled = isPairing || !ip || !port || !password || password.length < 6
@@ -36,33 +146,95 @@ export default function CodePairModal(props: IModalProps) {
     <LunaModal
       title={t('pairDevice')}
       visible={props.visible}
-      onClose={props.onClose}
-      width={400}
+      onClose={close}
+      width={420}
     >
-      <Row className="modal-setting-row">
-        <Input title={t('ipAddress')} value={ip} onChange={(ip) => setIp(ip)} />
-        <Input
-          title={t('port')}
-          value={port}
-          onChange={(port) => setPort(port)}
-        />
-      </Row>
-      <div className={Style.pairingCode}>
-        <div className={Style.pairingCodeTitle}>{t('pairingCode')}</div>
-        <LunaOtpInput
-          onChange={(password) => {
-            setPassword(password)
-          }}
-        />
+      <div className={Style.tabs} role="tablist" aria-label={t('pairDevice')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'qr'}
+          className={className(Style.tab, { [Style.active]: mode === 'qr' })}
+          onClick={() => setMode('qr')}
+        >
+          {t('qrPairing')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'code'}
+          className={className(Style.tab, { [Style.active]: mode === 'code' })}
+          onClick={() => setMode('code')}
+        >
+          {t('codePairing')}
+        </button>
       </div>
-      <div
-        className={className('modal-button', 'button', 'primary', {
-          disabled,
-        })}
-        onClick={pair}
-      >
-        {isPairing ? <LoadingCircle className={Style.loading} /> : t('pair')}
-      </div>
+      {mode === 'qr' ? (
+        <div className={Style.qrPanel} role="tabpanel">
+          <div className={Style.qrHint}>{t('qrPairHint')}</div>
+          <div className={Style.qrImage}>
+            {qrImage ? (
+              <img src={qrImage} alt={t('qrPairing')} />
+            ) : (
+              <LoadingCircle className={Style.qrLoading} />
+            )}
+          </div>
+          <div
+            className={className(Style.qrStatus, {
+              [Style.error]: qrStatus === 'qrPairFailed',
+              [Style.success]:
+                qrStatus === 'qrPairConnected' || qrStatus === 'qrPairPaired',
+            })}
+          >
+            {t(qrStatus, { seconds: secondsLeft })}
+          </div>
+          {qrError && <div className={Style.qrError}>{qrError}</div>}
+          {qrStatus === 'qrPairFailed' && (
+            <button
+              type="button"
+              className={className('modal-button', 'button', 'primary')}
+              onClick={() => setQrAttempt((attempt) => attempt + 1)}
+            >
+              {t('retry')}
+            </button>
+          )}
+        </div>
+      ) : (
+        <div role="tabpanel">
+          <Row className="modal-setting-row">
+            <Input
+              title={t('ipAddress')}
+              value={ip}
+              onChange={(ip) => setIp(ip)}
+            />
+            <Input
+              title={t('port')}
+              value={port}
+              onChange={(port) => setPort(port)}
+            />
+          </Row>
+          <div className={Style.pairingCode}>
+            <div className={Style.pairingCodeTitle}>{t('pairingCode')}</div>
+            <LunaOtpInput
+              onChange={(password) => {
+                setPassword(password)
+              }}
+            />
+          </div>
+          <div
+            className={className('modal-button', 'button', 'primary', {
+              disabled,
+            })}
+            onClick={pair}
+          >
+            {isPairing ? (
+              <LoadingCircle className={Style.loading} />
+            ) : (
+              t('pair')
+            )}
+          </div>
+        </div>
+      )}
     </LunaModal>,
     document.body
   )

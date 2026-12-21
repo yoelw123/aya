@@ -1,3 +1,83 @@
+.tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: 14px;
+  border-radius: 7px;
+  background: var(--color-bg-container);
+}
+
+.tab {
+  flex: 1;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--color-text);
+  background: transparent;
+  cursor: pointer;
+
+  &.active {
+    color: #fff;
+    background: var(--color-primary);
+  }
+}
+
+.qr-panel {
+  text-align: center;
+}
+
+.qr-hint {
+  min-height: 40px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+
+.qr-image {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 240px;
+  height: 240px;
+  margin: 12px auto;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #fff;
+
+  img {
+    width: 240px;
+    height: 240px;
+  }
+}
+
+.qr-loading {
+  width: 28px;
+  height: 28px;
+  transform: scale(2, 2);
+}
+
+.qr-status {
+  min-height: 22px;
+  line-height: 1.5;
+
+  &.success {
+    color: var(--color-success);
+  }
+
+  &.error {
+    color: var(--color-error);
+  }
+}
+
+.qr-error {
+  max-height: 54px;
+  margin: 4px 0 10px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-error);
+  word-break: break-all;
+}
+
 .pairing-code {
   margin: 10px 0;
 }

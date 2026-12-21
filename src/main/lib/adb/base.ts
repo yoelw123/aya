@@ -200,8 +200,12 @@ export function spawnAdb(args: string[]): Promise<{
 
   return new Promise((resolve, reject) => {
     const cp = childProcess.spawn(bin, args, {
-      env: { ...process.env },
-      shell: true,
+      env: {
+        ...process.env,
+        ADB_MDNS_OPENSCREEN: process.env.ADB_MDNS_OPENSCREEN || '1',
+      },
+      shell: false,
+      windowsHide: true,
     })
 
     let stdout = ''

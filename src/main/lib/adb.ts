@@ -33,14 +33,19 @@ import * as port from './adb/port'
 import { getCpuLoads, getCpus, getCpuTemperature } from './adb/cpu'
 import log from 'share/common/log'
 import {
+  IQrPairResult,
+  IpcCancelQrPairSession,
   IpcConnectDevice,
+  IpcCreateQrPairSession,
   IpcDisconnectDevice,
   IpcDumpWindowHierarchy,
   IpcGetDevices,
   IpcInputKey,
   IpcPairDevice,
   IpcScreencap,
+  IpcWaitQrPairSession,
 } from 'common/types'
+import crypto from 'node:crypto'
 import path from 'node:path'
 import childProcess from 'node:child_process'
 import isMac from 'licia/isMac'
@@ -305,9 +310,211 @@ const disconnectDevice: IpcDisconnectDevice = async function (host, port) {
 }
 
 const pairDevice: IpcPairDevice = async function (host, port, password) {
-  const { stdout } = await spawnAdb(['pair', `${host}:${port}`, password])
-  if (!contain(stdout, 'Successfully')) {
-    throw new Error(`Pair device failed: ${stdout}`)
+  const { stdout, stderr, code } = await spawnAdb([
+    'pair',
+    `${host}:${port}`,
+    password,
+  ])
+  const output = trim(`${stdout}\n${stderr}`)
+  const safeOutput = password
+    ? output.replaceAll(password, '[redacted]')
+    : output
+  if (code !== 0 || !/Successfully paired/i.test(output)) {
+    throw new Error(
+      `Pair device failed: ${safeOutput || `ADB exited with ${code ?? 'unknown'}`}`
+    )
+  }
+}
+
+interface QrPairSessionState {
+  id: string
+  serviceName: string
+  password: string
+  expiresAt: number
+  cancelled: boolean
+  waiting: boolean
+}
+
+interface MdnsService {
+  name: string
+  type: string
+  host: string
+  port: number
+}
+
+const qrPairSessions = new Map<string, QrPairSessionState>()
+const qrPairTimeout = 2 * 60 * 1000
+
+function randomQrValue(length: number) {
+  const alphabet =
+    'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+  const bytes = crypto.randomBytes(length)
+  let result = ''
+  for (let i = 0; i < length; i++) {
+    result += alphabet[bytes[i] % alphabet.length]
+  }
+  return result
+}
+
+const createQrPairSession: IpcCreateQrPairSession = async function () {
+  for (const [sessionId, session] of qrPairSessions) {
+    if (session.cancelled || session.expiresAt <= Date.now()) {
+      qrPairSessions.delete(sessionId)
+    }
+  }
+  const id = crypto.randomUUID()
+  const serviceName = `studio-${randomQrValue(10)}`
+  const password = randomQrValue(10)
+  const expiresAt = Date.now() + qrPairTimeout
+  qrPairSessions.set(id, {
+    id,
+    serviceName,
+    password,
+    expiresAt,
+    cancelled: false,
+    waiting: false,
+  })
+
+  return {
+    id,
+    qrContent: `WIFI:T:ADB;S:${serviceName};P:${password};;`,
+    expiresAt,
+  }
+}
+
+const cancelQrPairSession: IpcCancelQrPairSession = async function (sessionId) {
+  const session = qrPairSessions.get(sessionId)
+  if (session) {
+    session.cancelled = true
+    qrPairSessions.delete(sessionId)
+  }
+}
+
+async function getMdnsServices(): Promise<MdnsService[]> {
+  const { stdout, stderr, code } = await spawnAdb(['mdns', 'services'])
+  if (code !== 0) {
+    throw new Error(trim(stderr || stdout) || 'Unable to query ADB mDNS')
+  }
+
+  const services: MdnsService[] = []
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = trim(rawLine)
+    const match = line.match(
+      /^(\S+)\s+(_adb(?:-tls-(?:pairing|connect))?\._tcp)\.?\s+(\[[^\]]+\]|\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/
+    )
+    if (match) {
+      services.push({
+        name: match[1],
+        type: match[2],
+        host: match[3],
+        port: toNum(match[4]),
+      })
+    }
+  }
+  return services
+}
+
+async function waitForQrPairingService(session: QrPairSessionState) {
+  while (Date.now() < session.expiresAt) {
+    if (session.cancelled) {
+      return null
+    }
+    const service = (await getMdnsServices()).find(
+      (service) =>
+        service.name === session.serviceName &&
+        service.type === '_adb-tls-pairing._tcp'
+    )
+    if (service) {
+      logger.info(
+        'QR pairing service found',
+        service.name,
+        `${service.host}:${service.port}`
+      )
+      return service
+    }
+    await sleep(1000)
+  }
+  throw new Error('QR pairing timed out')
+}
+
+function stripIpv6Brackets(host: string) {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+}
+
+async function connectQrPairedDevice(
+  host: string,
+  session: QrPairSessionState
+): Promise<boolean> {
+  const targetHost = stripIpv6Brackets(host)
+  const deadline = Math.min(session.expiresAt, Date.now() + 15_000)
+  while (Date.now() < deadline && !session.cancelled) {
+    const services = await getMdnsServices()
+    const service = services.find(
+      (item) =>
+        stripIpv6Brackets(item.host) === targetHost &&
+        item.type === '_adb-tls-connect._tcp'
+    )
+    if (service) {
+      const connectHost = stripIpv6Brackets(service.host)
+      const devices = await client.listDevices()
+      const targetId = `${service.host}:${service.port}`
+      const plainId = `${connectHost}:${service.port}`
+      const alreadyConnected = devices.some(
+        (device) =>
+          (device.id === targetId || device.id === plainId) &&
+          device.type === 'device'
+      )
+      if (!alreadyConnected) {
+        await connectDevice(connectHost, service.port)
+      }
+      return true
+    }
+    await sleep(1000)
+  }
+  return false
+}
+
+const waitQrPairSession: IpcWaitQrPairSession = async function (
+  sessionId
+): Promise<IQrPairResult> {
+  const session = qrPairSessions.get(sessionId)
+  if (!session) {
+    throw new Error('QR pairing session not found')
+  }
+  if (session.waiting) {
+    throw new Error('QR pairing session is already waiting')
+  }
+  session.waiting = true
+
+  try {
+    const service = await waitForQrPairingService(session)
+    if (!service) {
+      return { host: '', port: 0, connected: false, cancelled: true }
+    }
+    const { stdout, stderr, code } = await spawnAdb([
+      'pair',
+      `${service.host}:${service.port}`,
+      session.password,
+    ])
+    const output = trim(`${stdout}\n${stderr}`)
+    const safeOutput = output.replaceAll(session.password, '[redacted]')
+    logger.info(
+      'QR pairing command finished',
+      `${service.host}:${service.port}`,
+      `exit=${code}`,
+      safeOutput || '(no output)'
+    )
+    if (code !== 0 || !/Successfully paired/i.test(output)) {
+      throw new Error(
+        `ADB pairing failed (exit ${code ?? 'unknown'}): ${
+          safeOutput || 'No error details returned by ADB'
+        }`
+      )
+    }
+    const connected = await connectQrPairedDevice(service.host, session)
+    return { host: service.host, port: service.port, connected }
+  } finally {
+    qrPairSessions.delete(sessionId)
   }
 }
 
@@ -379,25 +586,36 @@ export async function init() {
     }
   })
 
+  process.env.ADB_MDNS_OPENSCREEN = process.env.ADB_MDNS_OPENSCREEN || '1'
   client = Adb.createClient({
     bin: getAdbPath(),
   })
   async function track() {
     logger.info('track devices')
+    let reconnectScheduled = false
+    const reconnect = async () => {
+      if (reconnectScheduled) {
+        return
+      }
+      reconnectScheduled = true
+      await sleep(2000)
+      track()
+    }
     try {
       const tracker = await client.trackDevices()
       tracker.on('add', onDeviceChange)
       tracker.on('remove', onDeviceChange)
-      tracker.on('error', () => {
-        logger.error('tracker error')
+      tracker.on('error', (err) => {
+        logger.error('tracker error', err)
+        reconnect()
       })
-      tracker.on('end', async () => {
+      tracker.on('end', () => {
         logger.info('tracker end')
-        await sleep(2000)
-        track()
+        reconnect()
       })
     } catch (e) {
       logger.error('track error', e)
+      reconnect()
     }
   }
   function onDeviceChange() {
@@ -433,4 +651,7 @@ export async function init() {
   handleEvent('startWireless', startWireless)
   handleEvent('restartAdbServer', restartAdbServer)
   handleEvent('pairDevice', pairDevice)
+  handleEvent('createQrPairSession', createQrPairSession)
+  handleEvent('waitQrPairSession', waitQrPairSession)
+  handleEvent('cancelQrPairSession', cancelQrPairSession)
 }

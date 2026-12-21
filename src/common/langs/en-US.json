@@ -198,6 +198,8 @@
   "openPairModal": "Pair New Device",
   "wifiConnectSuccess": "Connected {{count}} device(s)",
   "wifiConnectPartial": "Connected {{succeeded}} device(s), {{failed}} failed",
+  "connectedNewPort": "Connected on updated port ({{target}})",
+  "wifiScanTag": "Port scan",
   "enabled": "Enabled",
   "disabled": "Disabled",
   "storageUsage": "Storage Usage",

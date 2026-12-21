@@ -130,6 +130,17 @@
   white-space: nowrap;
 }
 
+.scan-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 15px;
+  color: var(--color-primary);
+  background: var(--color-primary-bg);
+}
+
 .item-error {
   margin-top: 2px;
   font-size: 11px;

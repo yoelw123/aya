@@ -91,17 +91,31 @@ class Store extends BaseStore {
     }
   }
   updateDevices(devices: IDevice[]) {
-    let remoteDevices: IDevice[] = toJS(this.remoteDevices)
-    each(remoteDevices, (device) => {
+    const onlineRemote = filter(devices, (device) => isRemoteDevice(device.id))
+    const onlineIds = new Set(onlineRemote.map((d) => d.id))
+    const onlineSerials = new Set(
+      onlineRemote.map((d) => d.serialno).filter((s) => Boolean(s))
+    )
+
+    let offlineRemote: IDevice[] = toJS(this.remoteDevices)
+    each(offlineRemote, (device) => {
       device.type = 'offline'
     })
-    remoteDevices = unique(remoteDevices, (a, b) => a.serialno === b.serialno)
+    offlineRemote = filter(offlineRemote, (device) => {
+      if (onlineIds.has(device.id)) {
+        return false
+      }
+      if (device.serialno && onlineSerials.has(device.serialno)) {
+        return false
+      }
+      return true
+    })
+
+    const combined = concat(onlineRemote, offlineRemote)
+    let remoteDevices = unique(combined, (a, b) => a.id === b.id)
     remoteDevices = unique(
-      concat(
-        remoteDevices,
-        filter(devices, (device) => isRemoteDevice(device.id))
-      ),
-      (a, b) => a.id === b.id
+      remoteDevices,
+      (a, b) => Boolean(a.serialno) && a.serialno === b.serialno
     )
     this.devices = filter(devices, (device) => !isRemoteDevice(device.id))
 

@@ -198,6 +198,8 @@
   "openPairModal": "配对新设备",
   "wifiConnectSuccess": "已连接 {{count}} 台设备",
   "wifiConnectPartial": "成功连接 {{succeeded}} 台设备，{{failed}} 台失败",
+  "connectedNewPort": "已通过新端口连接（{{target}}）",
+  "wifiScanTag": "端口扫描",
   "enabled": "已启用",
   "disabled": "已禁用",
   "storageUsage": "存储占用",

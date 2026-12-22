@@ -180,6 +180,8 @@ export function parseAdbMdnsOutput(stdout: string): IMdnsService[] {
   return services
 }
 
+let adbMdnsRestartAttempted = false
+
 export async function getAdbMdnsCheck(): Promise<string> {
   try {
     const { stdout, stderr } = await spawnAdb(['mdns', 'check'], 5000)
@@ -188,6 +190,28 @@ export async function getAdbMdnsCheck(): Promise<string> {
   } catch {
     return 'unavailable'
   }
+}
+
+export async function ensureAdbMdnsRunning(): Promise<string> {
+  let status = await getAdbMdnsCheck()
+  if (
+    /mdns daemon version/i.test(status) ||
+    process.env.ADB_MDNS === '0' ||
+    adbMdnsRestartAttempted
+  ) {
+    return status
+  }
+  adbMdnsRestartAttempted = true
+  logger.info('ADB mDNS not running, restarting ADB server once', status)
+  try {
+    await spawnAdb(['kill-server'], 5000)
+    await sleep(300)
+    await spawnAdb(['start-server'], 10_000)
+    status = await getAdbMdnsCheck()
+  } catch (err) {
+    logger.warn('Failed to restart ADB server for mDNS', err)
+  }
+  return status
 }
 
 export async function getAdbMdnsServices(): Promise<IMdnsService[]> {

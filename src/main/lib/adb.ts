@@ -37,7 +37,7 @@ import {
   discoverMdnsServices,
   extractSerialFromMdnsName,
   formatAdbTarget,
-  getAdbMdnsCheck,
+  ensureAdbMdnsRunning,
   getAdbMdnsServices,
   mergeMdnsServices,
   normalizeMdnsHost,
@@ -836,7 +836,7 @@ const waitQrPairSession: IpcWaitQrPairSession = async function (
   }
   session.waiting = true
 
-  const adbMdnsStatus = await getAdbMdnsCheck()
+  const adbMdnsStatus = await ensureAdbMdnsRunning()
   const browser = startMdnsBrowser(
     ['_adb-tls-pairing._tcp', '_adb-tls-connect._tcp'],
     { unicastPeers: knownHosts }
